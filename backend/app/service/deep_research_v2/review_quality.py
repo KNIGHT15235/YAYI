@@ -6,7 +6,7 @@ still needs semantic review. Corpus search cannot establish universal absence.
 import re
 from collections import Counter
 
-REVIEW_CONTRACT_VERSION = 2
+REVIEW_CONTRACT_VERSION = 3
 STATUSES = {"supported", "contradicted", "insufficient", "unverified"}
 RELATIONS = {"supports", "contradicts", "insufficient", "unreadable"}
 REASON_CODES = {"content_checked", "content_unavailable", "semantic_uncertain"}
@@ -15,8 +15,8 @@ REASON_CODES = {"content_checked", "content_unavailable", "semantic_uncertain"}
 def build_review_materials(evidence_rows):
     """Describe only the exact bounded content in this request, not full ledger.
 
-    Locator tags, quote candidates and writer link verification do not belong
-    in semantic input. Asset content retains hydration/omission boundaries.
+    Location-specific readings are supplied separately per claim. Asset
+    content retains hydration/omission boundaries.
     """
     materials = []
     for row in evidence_rows:
@@ -41,6 +41,126 @@ def build_review_materials(evidence_rows):
                           "text": text, "text_truncated": bool(row.get("text_truncated")),
                           "assets": assets, "availability": availability})
     return materials
+
+
+def assertion_units(text):
+    """Stable, ordered coverage slots, not an NLP claim of atomicity.
+
+    The reviewer still reads the whole paragraph for subjects, qualifications
+    and any conjunctions left inside a slot. Never drop a short numeric clause.
+    """
+    parts = re.split(r"[。！？；;!?\n，]+|(?<!\d),|,(?!\d)|(?<=\.)\s+|"
+                     r"(?=并且|而且|同时|但是|但在|(?<![并而])且\w)|"
+                     r"\s+(?=(?:but|whereas|and)\s)", str(text), flags=re.I)
+    return [{"assertion_id": f"A{i}", "text": part}
+            for i, part in enumerate(filter(None, (s.strip() for s in parts)), 1)]
+
+
+def build_review_claim(claim, materials):
+    """Expose only current, revalidated pointers; no writer verdicts or prior reviews."""
+    by_id = {m["evidence_id"]: m for m in materials}
+    current = {key: claim.get(key) for key in ("claim_id", "section_id", "claim_text", "evidence_ids")}
+    current["assertions"] = assertion_units(claim["claim_text"])
+    locations = []
+    for i, link in enumerate(claim.get("evidence_links") or [], 1):
+        if link.get("verification") != "validated":
+            continue
+        target = {key: link[key] for key in ("evidence_id", "asset_id", "quote_id", "locator", "text_span") if key in link}
+        material = by_id.get(link["evidence_id"], {})
+        available = material.get("availability", {})
+        aid = link.get("asset_id")
+        asset = next((a for a in material.get("assets", []) if aid and a.get("asset_id") == aid), {})
+        readable = aid in available.get("readable_asset_ids", []) if aid else available.get("text_available", False)
+        visible = (asset.get("content") or asset.get("context_text")) if aid else material.get("text")
+        excerpt = link.get("quote")
+        if excerpt is not None:
+            readable = readable and bool(excerpt) and excerpt in (visible or "")
+        elif "selected_row_text" in link:
+            excerpt = link["selected_row_text"]
+            readable = readable and bool(excerpt)
+        else:
+            # An entire selected asset can be read by id. A naked page or
+            # bounding box cannot establish which words on that page were read.
+            readable = readable and bool(aid)
+        if excerpt is not None:
+            readable = readable and len(excerpt) <= 1200
+            if readable:
+                target["excerpt"] = excerpt
+        target.update(location_id=f"L{i}", readable=bool(readable))
+        locations.append(target)
+    current["locations"] = locations
+    return current
+
+
+def _unit_checks(raw, units, key, errors):
+    """Require a bijection with server-assigned ids, including on retry."""
+    expected = {u[key]: u for u in units}
+    if not isinstance(raw, list):
+        errors.append("missing_" + key)
+        return []
+    checks = []
+    for item in raw:
+        uid = item.get(key) if isinstance(item, dict) else None
+        if not isinstance(uid, str) or uid not in expected:
+            errors.append("unknown_or_duplicate_" + key)
+            continue
+        source = expected.pop(uid)
+        relation, reason = item.get("relation"), item.get("reason")
+        if (not isinstance(relation, str) or relation not in RELATIONS
+                or not isinstance(reason, str) or not reason.strip()):
+            errors.append("invalid_check_" + key)
+            continue
+        if key == "location_id" and relation in ("supports", "contradicts") and not source["readable"]:
+            errors.append("unreadable_location_used")
+        quote = item.get("quote")
+        if key == "location_id" and quote is not None and (
+                not isinstance(quote, str) or not quote.strip() or quote not in source.get("excerpt", "")):
+            errors.append("location_quote_outside_selection")
+        checks.append({**source, "relation": relation, "reason": reason.strip()})
+    if expected:
+        errors.append("missing_" + key)
+    return checks
+
+
+def _validate_units(row, current, evidence_checks, errors):
+    if not current["assertions"]:
+        errors.append("empty_claim")
+    locations = _unit_checks(row.get("location_checks", []), current["locations"], "location_id", errors)
+    raw = row.get("assertion_checks")
+    assertions = _unit_checks(raw, current["assertions"], "assertion_id", errors)
+    if errors:
+        return {}, []
+    by_location = {loc["location_id"]: loc["evidence_id"] for loc in locations}
+    expected = set(current["evidence_ids"])
+    bound_ids, bound_locations = set(), set()
+    failures = []
+    for item, check in zip(raw, assertions):
+        eids, lids = item.get("evidence_ids"), item.get("location_ids", [])
+        if any(not isinstance(ids, list) or any(not isinstance(i, str) or i not in known for i in ids)
+               or len(set(ids)) != len(ids) for ids, known in ((eids, expected), (lids, by_location))):
+            errors.append("invalid_assertion_references")
+            continue
+        if not all(by_location[i] in eids for i in lids):
+            errors.append("location_evidence_mismatch")
+        check.update(evidence_ids=eids, location_ids=lids)
+        if check["relation"] == "supports":
+            if not eids:
+                errors.append("assertion_without_evidence")
+            if (set(eids) & set(by_location.values())) - {by_location[i] for i in lids}:
+                errors.append("assertion_without_selected_location")
+            bound_ids.update(eids)
+            bound_locations.update(lids)
+        else:
+            failures.append("子句 " + check["assertion_id"] + "：" + check["reason"][:160])
+    for loc in locations:
+        if loc["relation"] != "supports":
+            failures.append("定位 " + loc["location_id"] + "：" + loc["reason"][:160])
+    for check in evidence_checks:
+        if check["relation"] != "supports":
+            failures.append("引用未支撑正文：" + check["reason"][:160])
+    if not failures and (bound_ids != expected or bound_locations != set(by_location)):
+        failures.append("存在未关联到任何受支持子句的引用或定位。")
+    return {"location_checks": locations, "assertion_checks": assertions}, failures
 
 
 def scope_overreach(text):
@@ -134,13 +254,19 @@ def validate_review_response(response, claims, materials):
             errors.append("available_content_marked_missing")
         if isinstance(status, str) and status in {"supported", "contradicted"} and reason_code != "content_checked":
             errors.append("unchecked_verdict")
+        details, unsupported = _validate_units(row, build_review_claim(claim, materials), checks, errors)
         if errors:
             violations[cid] = list(dict.fromkeys(errors))
             continue
         scope_errors = scope_overreach(claim.get("claim_text", ""))
         checked_row = {"claim_id": cid, "status": status, "reason": row["reason"].strip(),
                        "reason_code": reason_code, "evidence_checks": checks,
-                       "review_contract_version": REVIEW_CONTRACT_VERSION, "scope_errors": scope_errors}
+                       "review_contract_version": REVIEW_CONTRACT_VERSION, "scope_errors": scope_errors, **details}
+        if status == "supported" and unsupported:
+            # A real negative assessment is final for this round, not a schema
+            # error to be re-prompted until it disappears.
+            checked_row.update(status="insufficient", reason_code="partial_support",
+                               reason="；".join(unsupported[:3]))
         if scope_errors and status == "supported":
             checked_row.update(status="insufficient", reason_code="scope_overreach",
                                reason="当前检索样本不能支持领域不存在或所有研究均无此结果的断言；请限定为本次已读材料的证据边界。")

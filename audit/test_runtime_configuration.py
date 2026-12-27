@@ -30,7 +30,6 @@ class ModelConfigurationTests(unittest.IsolatedAsyncioTestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(graph_module, "get_config", return_value=LLMConfig()))
             stack.enter_context(patch.object(graph_module, "get_checkpoint_service", return_value=None))
-            stack.enter_context(patch.object(graph_module, "LANGGRAPH_AVAILABLE", False))
             for constructor in ("ChiefArchitect", "DeepScout", "DataAnalyst", "CodeWizard", "LeadWriter", "CriticMaster"):
                 stack.enter_context(patch.object(graph_module, constructor,
                     side_effect=lambda *args, **kwargs: SimpleNamespace(model=args[-1])))

@@ -7,7 +7,8 @@ PROFILES = {
     "science": {
         "profile_id": "science", "mode": "science", "discipline": "跨学科科研",
         "version": PROFILE_VERSION, "min_papers": 60, "max_analysis_search_rounds": 2,
-        "supplementary_policy": "dual_loop", "max_review_retries": 1,
+        "supplementary_policy": "requirement_gated", "max_review_retries": 1,
+        "max_review_search_rounds": 1,
         "science_retrieval": {"enabled": True, "max_depth": 2, "max_branches": 2,
                               "max_queries": 8, "max_initial_queries": 8, "max_requests": 48, "max_documents": 2400, "max_papers": 200,
                               "max_seconds": 600, "query_timeout_seconds": 90,

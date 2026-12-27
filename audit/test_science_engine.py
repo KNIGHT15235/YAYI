@@ -23,6 +23,7 @@ from service.deep_research_v2.state import create_initial_state
 from service.deep_research_v2.graph import DeepResearchGraph
 from service.deep_research_v2.agents.critic import CriticMaster
 from service.deep_research_v2.manual_review import initialize_manual_review
+from service.deep_research_v2.review_quality import assertion_units
 from router.research_router import ResumeResearchRequest, _prepare_bounded_recheck, resume_research
 research_router_module = importlib.import_module("router.research_router")
 
@@ -61,6 +62,8 @@ def review_result(claim, status="supported", reason="fixture evidence check"):
     relation = {"supported": "supports", "contradicted": "contradicts", "insufficient": "insufficient", "unverified": "insufficient"}[status]
     return {"claim_id": claim["claim_id"], "status": status, "reason": reason,
             "reason_code": "semantic_uncertain" if status == "unverified" else "content_checked",
+            "assertion_checks": [{"assertion_id": a["assertion_id"], "evidence_ids": claim["evidence_ids"],
+                                  "relation": relation, "reason": reason} for a in assertion_units(claim["claim_text"])],
             "evidence_checks": [{"evidence_id": eid, "relation": relation, "reason": reason} for eid in claim["evidence_ids"]]}
 
 

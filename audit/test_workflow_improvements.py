@@ -137,7 +137,7 @@ class DualLoopTests(unittest.IsolatedAsyncioTestCase):
 
                 scout._execute_local_search.assert_awaited_once_with(
                     task["query"], kb_name="同名知识库", user_id="authenticated-owner-id",
-                    knowledge_base_id="server-authorized-kb-id")
+                    knowledge_base_id="server-authorized-kb-id", diagnostics={})
 
     async def test_analysis_service_failure_is_not_sufficiency(self):
         state = fixture_state(1)

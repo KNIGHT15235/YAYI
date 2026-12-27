@@ -2,8 +2,7 @@
 """
 DeepResearch V2.0 - 状态管理模块
 
-实现全局工作记忆（Global Working Memory），所有Agent共享此状态。
-使用 TypedDict 确保类型安全，与 LangGraph 完美兼容。
+六个角色共享研究状态，TypedDict 为阶段处理和检查点读写提供静态类型提示。
 """
 
 from typing import TypedDict, List, Dict, Any, Optional, Literal
@@ -21,8 +20,8 @@ class ResearchPhase(str, Enum):
     WRITING = "writing"              # 撰写阶段
     REVIEWING = "reviewing"          # 对抗审核阶段
     REVIEW_RETRY = "review_retry"    # 核验服务失败后的有界重试，不改写事实
-    RE_RESEARCHING = "re_researching"  # 补充搜索阶段（审核发现缺失信息后）
-    REVISING = "revising"            # 修订阶段（仅文字修改）
+    RE_RESEARCHING = "re_researching"  # 分析或审核请求补检
+    REVISING = "revising"            # 基于现有证据与审核意见修订
     COMPLETED = "completed"          # 完成
 
 
@@ -105,12 +104,7 @@ class AgentLog:
 
 
 class ResearchState(TypedDict):
-    """
-    LangGraph 状态定义
-
-    这是整个研究过程的全局状态，所有Agent都在读写这个状态。
-    使用 TypedDict 以获得类型提示和 LangGraph 兼容性。
-    """
+    """研究任务的共享数据，恢复时以 _next_step 指示下一待执行阶段。"""
     # 基础信息
     profile_id: str
     research_profile: Dict[str, Any]
@@ -141,6 +135,9 @@ class ResearchState(TypedDict):
     review_candidate_gaps: Dict[str, Any]
     review_repair_actions: List[Dict[str, Any]]
     repair_analysis_history: List[str]
+    reanalysis_claim_ids: List[str]         # 冲突复核待分析的声明
+    decision_trace: List[Dict[str, Any]]   # 各阶段的决策、原因和迭代轮次
+    node_timings: List[Dict[str, Any]]
     review_retry_count: int
     outcome: str                           # Execution outcome is not a quality verdict
     research_outcome: str                  # Backward-compatible outcome alias
@@ -149,12 +146,15 @@ class ResearchState(TypedDict):
     query: str                              # 用户原始问题
     session_id: str                         # 会话ID
     phase: str                              # 当前阶段
+    _next_step: str                         # 首次保存后可用，旧检查点可由 phase 推断
     iteration: int                          # 当前迭代轮次
     max_iterations: int                     # 最大迭代次数
 
     # 搜索模式配置
     search_web: bool                        # 是否启用网络搜索
     search_local: bool                      # 是否启用本地知识库搜索
+    kb_name: Optional[str]                  # 当前显示名，允许改名
+    knowledge_base_id: Optional[str]        # 恢复时校验的原始知识库身份
 
     # 规划输出
     outline: List[Dict[str, Any]]           # 动态大纲 (Section序列化)
@@ -193,6 +193,13 @@ class ResearchState(TypedDict):
     logs: List[Dict[str, Any]]              # 执行日志
     errors: List[str]                       # 错误记录
     messages: List[Dict[str, Any]]          # Agent间消息（用于流式输出）
+
+
+def checkpoint_matches_session(state, session_id: str) -> bool:
+    """Legacy snapshots may omit the session ID inside the authenticated row."""
+    return (bool(session_id) and isinstance(state, dict)
+            and bool(state.get("_next_step") or state.get("phase"))
+            and state.get("session_id", session_id) == session_id)
 
 
 def create_initial_state(
@@ -244,6 +251,8 @@ def create_initial_state(
         section_evidence_packets={},
         analysis_search_history=[],
         analysis_decision="pending",
+        decision_trace=[],
+        node_timings=[],
         review_retry_count=0,
         outcome="pending",
         research_outcome="pending",

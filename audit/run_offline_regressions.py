@@ -45,7 +45,14 @@ if __name__ == "__main__":
         "test_hybrid_retrieval",
         "test_science_engine", "test_science_assets", "test_science_recursion",
         "test_scout_hypothesis_stage", "test_review_only_pipeline",
+        "test_claim_support_contract", "test_async_recovery", "test_replay_evaluation",
+        "test_repair_policy", "test_review_quality_contract", "test_manual_review_state",
         "test_research_regressions", "test_research_error_checkpoint", "test_docmind_result_shapes",
+        "test_attachments", "test_alignment_knowledge", "test_data_regressions", "test_science_news",
+        "test_literature_queries", "test_industry_scout_shapes", "test_industry_revision_integrity",
+        "test_alignment_research.OwnershipTests", "test_alignment_research.PublicFetchTests",
+        "test_alignment_research.AgentAlignmentTests", "test_database_catalog_security.SqlAstTests",
+        "test_database_catalog_security.CatalogTests",
     ]
     suite = unittest.defaultTestLoader.loadTestsFromNames(names)
     if quiet:

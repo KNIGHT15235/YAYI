@@ -18,8 +18,8 @@ from router.auth_router import get_current_user_required
 from service import ResearchService, ServiceConfig
 from service.checkpoint_service import get_checkpoint_service
 from service.deep_research_v2.service import DeepResearchV2Service
-from service.deep_research_v2.state import create_initial_state
-from service.knowledge_access import resolve_owned_knowledge_base
+from service.deep_research_v2.state import checkpoint_matches_session, create_initial_state
+from service.knowledge_access import resolve_checkpoint_knowledge_base, resolve_owned_knowledge_base
 from service.research_access import authorize_research_session
 from service.research_guard import ResearchLease
 from config.research_profiles import get_research_profile
@@ -279,13 +279,15 @@ async def resume_research(session_id: str, current_user: User = Depends(get_curr
         full = checkpoints.load_full_checkpoint(session_id, user_id=user_id)
         if not full:
             raise HTTPException(404, "No checkpoint found for this session")
-        state = full.get("state_json") or {}
+        state = full.get("state_json")
+        if not checkpoint_matches_session(state, session_id):
+            raise HTTPException(409, "Invalid checkpoint for this research session")
         if state.get("version") == "v1":
             raise HTTPException(400, "旧版研究不支持阶段恢复，请重新开始")
         state, _ = _prepare_bounded_recheck(full, request)
-        knowledge_base = _validate_local(db, user_id, state.get("search_local", False), state.get("kb_name"))
-        knowledge_base_id = str(knowledge_base.id) if knowledge_base is not None else None
-        state["knowledge_base_id"] = knowledge_base_id
+        if state.get("search_local"):
+            knowledge_base = resolve_checkpoint_knowledge_base(db, user_id, state)
+            state.update(knowledge_base_id=str(knowledge_base.id), kb_name=knowledge_base.name)
         # Publish the resumed lifecycle durably before any model work starts.
         # Ordinary paused/failed resumes must not keep their old PG status while
         # the next phase is running. Keep the saved execution position and data.

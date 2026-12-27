@@ -14,7 +14,7 @@ from service.deep_research_v2.evidence import normalize_paragraph, register_evid
 from service.deep_research_v2.science_roles import evidence_input, review_science
 from service.deep_research_v2.manual_review import initialize_manual_review
 from service.deep_research_v2.review_quality import (
-    build_review_materials, scope_overreach, validate_review_response,
+    assertion_units, build_review_materials, scope_overreach, validate_review_response,
 )
 
 ROLE = "service.deep_research_v2.science_roles"
@@ -40,6 +40,8 @@ def result_row(claim, status="supported", relation="supports", reason_code="cont
     row = {"claim_id": claim["claim_id"], "status": status,
            "reason": "The cited material explicitly describes the stated experiment; scope is unchanged.",
            "reason_code": reason_code,
+           "assertion_checks": [{"assertion_id": a["assertion_id"], "evidence_ids": claim["evidence_ids"],
+                                 "relation": relation, "reason": "Fixture check."} for a in assertion_units(claim["claim_text"])],
            "evidence_checks": [{"evidence_id": eid, "relation": relation,
                                 "reason": "Checked the supplied original material, not citation precision."}
                                for eid in claim["evidence_ids"]]}

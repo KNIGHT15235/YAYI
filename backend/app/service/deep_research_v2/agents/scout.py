@@ -1111,7 +1111,8 @@ URL: {url}
         return self.parse_json_response(response)
 
     async def _execute_local_search(self, query: str, top_k: int = 10, kb_name: str = None,
-                                    user_id: str = None, knowledge_base_id: str = None) -> List[Dict]:
+                                    user_id: str = None, knowledge_base_id: str = None,
+                                    *, diagnostics=None) -> List[Dict]:
         """
         执行本地知识库搜索 - 使用 Milvus 向量检索
 
@@ -1124,18 +1125,22 @@ URL: {url}
         """
         if not self.milvus_service or not MILVUS_AVAILABLE:
             self.logger.warning("Milvus service not available for local search")
+            if diagnostics is not None:
+                diagnostics["error"] = "milvus_unavailable"
             return []
 
         try:
             if not kb_name:
                 self.logger.warning("No knowledge base selected for local search")
+                if diagnostics is not None:
+                    diagnostics["error"] = "missing_knowledge_base"
                 return []
             self.logger.info(f"Executing local knowledge base search: {query[:50]}...")
             # 复用上传接口对应的索引命名和 embedding 形状。
             from service.retrieval_service import retrieve_from_knowledge_base
             results = await asyncio.to_thread(
                 retrieve_from_knowledge_base, kb_name, query, top_k,
-                user_id=user_id, knowledge_base_id=knowledge_base_id
+                user_id=user_id, knowledge_base_id=knowledge_base_id, diagnostics=diagnostics
             )
 
             # 格式化结果为与网络搜索一致的格式
@@ -1160,7 +1165,9 @@ URL: {url}
             return formatted_results
 
         except Exception as e:
-            self.logger.error(f"Local search error for '{query}': {e}")
+            self.logger.error("Local search unavailable (%s)", type(e).__name__)
+            if diagnostics is not None:
+                diagnostics["error"] = type(e).__name__
             return []
 
     async def _execute_search(self, query: str, count: int = 10) -> List[Dict]:

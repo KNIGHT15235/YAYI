@@ -433,7 +433,8 @@ def normalize_evidence_links(state, evidence_ids, links=None):
                 continue
             excerpt = content[span["start"]:span["end"]]
         row_keys = {"row_index", "row_start", "row_end", "column_index", "column_start", "column_end", "row", "column"}
-        if asset and isinstance(locator, dict) and row_keys.intersection(locator) and excerpt:
+        row_text = None
+        if asset and isinstance(locator, dict) and row_keys.intersection(locator):
             # A real row and a real quote from a DIFFERENT row are not a valid
             # pair. Check the relationship, not just each field independently.
             row_values = (asset.get("locator") or {}).get("table_rows") or []
@@ -441,7 +442,7 @@ def normalize_evidence_links(state, evidence_ids, links=None):
                              and all(row.get(key) == locator[key] for key in row_keys.intersection(locator))]
             row_text = " | ".join(str(row.get("text") or row.get("content") or
                                       " | ".join(str(value) for value in row.get("cells", []))) for row in selected_rows)
-            if excerpt not in row_text:
+            if excerpt and excerpt not in row_text:
                 reject("引文与所选表格行/单元格不一致", eid, submitted)
                 continue
         # The caller cannot override an identity with a forged one.
@@ -456,6 +457,10 @@ def normalize_evidence_links(state, evidence_ids, links=None):
         if asset:
             item["asset_id"] = asset["asset_id"]
             item["visual_verification"] = (asset.get("hydration") or {}).get("visual_verification", "not_applicable")
+            if row_text is not None and not excerpt:
+                # A row-only reference must be reviewed against that row rather
+                # than other rows in this table. Never accept client row text.
+                item["selected_row_text"] = row_text
         if raw.get("quote_id"):
             item["quote_id"] = raw["quote_id"]
         for key, value in (("locator", locator), ("quote", excerpt), ("text_span", span)):
@@ -501,11 +506,13 @@ def normalize_paragraph(state, text, evidence_ids, section_id, ordinal, evidence
             "reason": "尚未逐条核验"}
 
 
-def validate_citations(state):
+def validate_citations(state, *, resolved_links=None):
     ledger = state.get("evidence_ledger", {})
     errors = []
     for claim in state.get("claims", []):
-        _, current_link_errors = normalize_evidence_links(state, claim.get("evidence_ids") or [], claim.get("evidence_links"))
+        links, current_link_errors = normalize_evidence_links(state, claim.get("evidence_ids") or [], claim.get("evidence_links"))
+        if resolved_links is not None:
+            resolved_links[claim["claim_id"]] = links
         if claim.get("evidence_link_errors") or current_link_errors:
             errors.append({"claim_id": claim["claim_id"], "reason": "引用定位无效，需修正后核验", "status": "insufficient"})
         if not claim.get("evidence_ids"):
@@ -566,6 +573,17 @@ def render_science_report(state):
                 rendered = (f"> ⚠️ **{status}，以下为待修订内容，不是已证实结论**\n> "
                             + rendered.replace("\n", "\n> ") + "\n>\n> 原因："
                             + str(claim.get("reason") or "尚未逐条核验").replace("\n", "\n> "))
+                if claim.get("verification_status") in {"insufficient", "contradicted"}:
+                    details = claim.get("review_details") or {}
+                    flags = []
+                    for check in details.get("assertion_checks", []):
+                        if check["relation"] != "supports" and check["text"] in claim["claim_text"]:
+                            flags.append("待核对子句「" + " ".join(check["text"].split())[:80] + "」")
+                    for check in details.get("location_checks", []):
+                        if check["relation"] != "supports":
+                            flags.append("请核对第 " + check["location_id"][1:] + " 处引用的原文位置")
+                    if flags:
+                        rendered += "\n>\n> " + "；".join(flags[:3]) + "。"
             paragraphs.append(rendered)
         parts.append(f"## {section['title']}\n\n" + "\n\n".join(paragraphs))
     if stats:

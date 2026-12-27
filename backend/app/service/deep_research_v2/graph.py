@@ -1,22 +1,18 @@
-
-"""
-DeepResearch V2.0 - 可恢复的 asyncio 科研状态机
-
-实现多智能体协作的状态机图：
-Plan -> Research -> Analyze -> Write -> Review -> (Revise) -> Complete
-
-线上入口使用 asyncio 状态机和节点内事件队列；保留 LangGraph 定义供历史兼容参考。
-"""
+"""六角色研究工作流。asyncio 状态机统一处理阶段路由、事件、取消和检查点。"""
 
 import logging
 import asyncio
-from typing import Dict, Any, List, Literal, AsyncGenerator
+from copy import deepcopy
+from typing import Dict, Any, AsyncGenerator
 from datetime import datetime
 from contextlib import aclosing
 
-# 直接使用缓存，避免 router -> service -> graph -> router 的循环导入
-# 把取消检查永久替换为无操作函数。
+# 直接读取取消标记，避免 router -> service -> graph -> router 的循环导入。
 from core.redis_client import cache
+from config.research_profiles import get_research_profile
+from .state import ResearchState, ResearchPhase, checkpoint_matches_session, create_initial_state
+from .agents import ChiefArchitect, DeepScout, CodeWizard, CriticMaster, LeadWriter, DataAnalyst
+from .evidence import ensure_science_state, scientific
 
 
 def is_research_cancelled(session_id: str) -> bool:
@@ -26,19 +22,6 @@ def is_research_cancelled(session_id: str) -> bool:
 
 def clear_cancel_flag(session_id: str):
     cache.delete(f"research:cancel:{session_id}")
-
-# LangGraph 导入 - 如果没有安装则使用简化版本
-try:
-    from langgraph.graph import StateGraph, END
-    LANGGRAPH_AVAILABLE = True
-except ImportError:
-    LANGGRAPH_AVAILABLE = False
-    logging.warning("LangGraph not installed. Using simplified workflow.")
-
-from .state import ResearchState, ResearchPhase, create_initial_state
-from .agents import ChiefArchitect, DeepScout, CodeWizard, CriticMaster, LeadWriter, DataAnalyst
-from .evidence import ensure_science_state, scientific
-from config.research_profiles import get_research_profile
 
 # 导入检查点服务
 try:
@@ -101,16 +84,10 @@ class ResearchEventQueue(asyncio.Queue):
 
 
 class DeepResearchGraph:
-    """
-    DeepResearch V2.0 工作流图
+    """编排规划、检索、分析、可视化、写作和审核六个角色。
 
-    实现完整的多智能体协作流程：
-    1. Plan (ChiefArchitect) - 分析问题，生成研究大纲
-    2. Research (DeepScout) - 并行深度搜索
-    3. Analyze (CodeWizard) - 数据分析和可视化
-    4. Write (LeadWriter) - 撰写报告
-    5. Review (CriticMaster) - 对抗式审核
-    6. Revise (LeadWriter) - 修订（如果需要）
+    写前分析可退回补检，审核可要求补检、重新分析或局部修订。
+    流式和收集最终结果的入口共用同一阶段循环。
     """
 
     def __init__(
@@ -176,12 +153,6 @@ class DeepResearchGraph:
 
         # 检查点服务
         self.checkpoint_service = get_checkpoint_service()
-
-        # 构建图
-        if LANGGRAPH_AVAILABLE:
-            self.graph = self._build_langgraph()
-        else:
-            self.graph = None
 
     def _apply_profile_models(self, profile):
         config = get_config()
@@ -259,99 +230,6 @@ class DeepResearchGraph:
             return None
         return self.checkpoint_service.get_checkpoint_info(session_id)
 
-    def _build_langgraph(self):
-        """构建 LangGraph 状态图"""
-        # 定义图
-        workflow = StateGraph(ResearchState)
-
-        # 添加节点
-        workflow.add_node("plan", self._plan_node)
-        workflow.add_node("research", self._research_node)
-        workflow.add_node("analyze", self._analyze_node)
-        workflow.add_node("write", self._write_node)
-        workflow.add_node("review", self._review_node)
-        workflow.add_node("revise", self._revise_node)
-
-        # 设置入口
-        workflow.set_entry_point("plan")
-
-        # 添加边
-        workflow.add_edge("plan", "research")
-        workflow.add_edge("research", "analyze")
-        workflow.add_edge("analyze", "write")
-        workflow.add_edge("write", "review")
-
-        # 条件边：审核后决定下一步
-        workflow.add_conditional_edges(
-            "review",
-            self._should_revise,
-            {
-                "revise": "revise",
-                "complete": END
-            }
-        )
-
-        # 修订后回到审核
-        workflow.add_edge("revise", "review")
-
-        return workflow.compile()
-
-    async def _plan_node(self, state: ResearchState) -> Dict[str, Any]:
-        """规划节点"""
-        logger.info("Executing Plan node...")
-        # 创建状态副本以避免直接修改
-        state = dict(state)
-        state["phase"] = ResearchPhase.INIT.value
-        result = await self.architect.process(state)
-        return dict(result)
-
-    async def _research_node(self, state: ResearchState) -> Dict[str, Any]:
-        """研究节点"""
-        logger.info("Executing Research node...")
-        state = dict(state)
-        state["phase"] = ResearchPhase.RESEARCHING.value
-        result = await self.scout.process(state)
-        return dict(result)
-
-    async def _analyze_node(self, state: ResearchState) -> Dict[str, Any]:
-        """分析节点"""
-        logger.info("Executing Analyze node...")
-        state = dict(state)
-        state["phase"] = ResearchPhase.ANALYZING.value
-        result = await self.wizard.process(state)
-        return dict(result)
-
-    async def _write_node(self, state: ResearchState) -> Dict[str, Any]:
-        """写作节点"""
-        logger.info("Executing Write node...")
-        state = dict(state)
-        state["phase"] = ResearchPhase.WRITING.value
-        result = await self.writer.process(state)
-        return dict(result)
-
-    async def _review_node(self, state: ResearchState) -> Dict[str, Any]:
-        """审核节点"""
-        logger.info("Executing Review node...")
-        state = dict(state)
-        state["phase"] = ResearchPhase.REVIEWING.value
-        result = await self.critic.process(state)
-        return dict(result)
-
-    async def _revise_node(self, state: ResearchState) -> Dict[str, Any]:
-        """修订节点"""
-        logger.info("Executing Revise node...")
-        state = dict(state)
-        state["phase"] = ResearchPhase.REVISING.value
-        result = await self.writer.process(state)
-        return dict(result)
-
-    def _should_revise(self, state: ResearchState) -> Literal["revise", "complete"]:
-        """决定是否需要修订"""
-        # 检查是否有未解决的严重问题
-        if state["unresolved_issues"] > 0 and state["iteration"] < state["max_iterations"]:
-            return "revise"
-        return "complete"
-
     async def run(
         self,
         query: str,
@@ -377,24 +255,20 @@ class DeepResearchGraph:
         Yields:
             SSE 事件字典
         """
-        # 尝试从检查点恢复
-        state = None
-        if resume and session_id:
-            state = self._load_checkpoint(session_id, user_id=user_id)
-            if not state:
+        if resume:
+            state = self._load_checkpoint(session_id, user_id=user_id) if session_id else None
+            if not checkpoint_matches_session(state, session_id):
                 yield {"type": "error", "code": "checkpoint_load_failed",
-                       "content": "检查点未能读取，未重置或重新启动研究；请稍后重试。"}
+                       "content": "无法读取当前会话的有效检查点，已保留原研究。"}
                 return
-            if state:
-                yield {
-                    "type": "research_resumed",
-                    "phase": state.get("phase", ""),
-                    "session_id": session_id,
-                    "timestamp": datetime.now().isoformat()
-                }
-
-        # 如果没有检查点，创建初始状态
-        if not state:
+            state.setdefault("session_id", session_id)
+            yield {
+                "type": "research_resumed",
+                "phase": state.get("phase", ""),
+                "session_id": session_id,
+                "timestamp": datetime.now().isoformat()
+            }
+        else:
             state = create_initial_state(
                 query, session_id,
                 search_web=search_web,
@@ -429,41 +303,12 @@ class DeepResearchGraph:
         for agent in (self.architect, self.scout, self.data_analyst, self.wizard, self.writer, self.critic):
             agent.cache_scope = str(user_id) if user_id else None
 
-        # 当前产品选择 asyncio 执行器以集中管理节点内进度、取消与恢复。
-        # 这是本项目的实现选择，并非 LangGraph 不支持实时流式输出。
         async with aclosing(self._run_simplified(state)) as events:
             async for event in events:
                 yield event
 
-    async def _run_with_langgraph(self, state: ResearchState) -> AsyncGenerator[Dict[str, Any], None]:
-        """使用 LangGraph 执行"""
-        # 追踪已输出的消息数量，避免重复
-        yielded_count = 0
-
-        try:
-            # LangGraph 的流式执行
-            async for output in self.graph.astream(state):
-                # 提取消息并输出
-                for node_name, node_state in output.items():
-                    if isinstance(node_state, dict) and "messages" in node_state:
-                        messages = node_state["messages"]
-                        # 只输出新消息（跳过已输出的）
-                        new_messages = messages[yielded_count:]
-                        for message in new_messages:
-                            yield message
-                        yielded_count = len(messages)
-
-        except Exception as e:
-            logger.error(f"LangGraph execution error: {e}")
-            yield {"type": "error", "content": str(e)}
-
     async def _run_simplified(self, state: ResearchState) -> AsyncGenerator[Dict[str, Any], None]:
-        """
-        简化版执行流程（不依赖 LangGraph）
-
-        使用 asyncio.Queue 实现实时流式输出
-        """
-        # 创建消息队列用于实时输出
+        """根据检查点中的下一阶段推进研究，通过有界队列发出阶段内事件。"""
         message_queue = ResearchEventQueue()
         state["_message_queue"] = message_queue
         active_task = None
@@ -495,8 +340,25 @@ class DeepResearchGraph:
 
             logger.info(f"Starting agent: {agent.name}")
 
-            # 启动 agent 处理任务
-            task = asyncio.create_task(agent.process(state))
+            async def measured_process():
+                # Measure inside the task: draining the SSE queue afterwards is
+                # client latency, not the time spent in this role.
+                clock = asyncio.get_running_loop().time
+                started, phase, iteration = clock(), state.get("phase"), state.get("iteration", 0)
+                outcome = "failed"
+                try:
+                    result = await agent.process(state)
+                    outcome = "returned"
+                    return result
+                except asyncio.CancelledError:
+                    outcome = "cancelled"
+                    raise
+                finally:
+                    state.setdefault("node_timings", []).append({
+                        "agent": agent.name, "phase": phase, "iteration": iteration,
+                        "duration_ms": round((clock() - started) * 1000, 2), "status": outcome})
+
+            task = asyncio.create_task(measured_process())
             active_task = task
             cancelled = asyncio.Event()
 
@@ -734,6 +596,11 @@ class DeepResearchGraph:
                         yield msg
                     next_step = "analyzing"
                 elif step == "analyzing":
+                    # The analyst consumes the conflict IDs. Only a review of
+                    # existing claims can reuse charts, never a fresh retrieval.
+                    conflict_review = (scientific(state) and bool(state.get("reanalysis_claim_ids"))
+                                       and state.get("analysis_continuation") == "revising")
+                    previous_stats = deepcopy(state.get("corpus_statistics")) if conflict_review else None
                     async for msg in run_agent_with_streaming(self.data_analyst):
                         yield msg
                     if scientific(state) and state.get("phase") in {"reviewing", "completed"}:
@@ -741,8 +608,9 @@ class DeepResearchGraph:
                     elif state.get("phase") == "re_researching":
                         next_step = "re_researching"
                     else:
-                        async for msg in run_agent_with_streaming(self.wizard):
-                            yield msg
+                        if not conflict_review or previous_stats != state.get("corpus_statistics"):
+                            async for msg in run_agent_with_streaming(self.wizard):
+                                yield msg
                         next_step = state.pop("analysis_continuation", "writing") if scientific(state) else "writing"
                 elif step == "writing":
                     async for msg in run_agent_with_streaming(self.writer):
@@ -841,6 +709,8 @@ class DeepResearchGraph:
                 "review_verdict": state.get("review_verdict", "unconfirmed"),
                 "stop_reason": state.get("stop_reason", "legacy_completion"),
                 "dropped_progress_events": message_queue.dropped_progress,
+                "decision_trace": state.get("decision_trace", []),
+                "node_timings": state.get("node_timings", []),
                 "final_report": state.get("final_report", ""),
                 "quality_score": state.get("quality_score", 0.0),
                 "facts_count": len(state.get("facts", [])),
@@ -895,7 +765,7 @@ class DeepResearchGraph:
                 logger.exception("Disconnected research stopped but its latest snapshot was NOT saved")
             raise
         except Exception as e:
-            logger.error(f"Simplified execution error: {e}")
+            logger.error(f"Research workflow error: {e}")
             # Keep evidence acquired inside the failed phase, not just the last
             # completed phase. Resume retries its saved continuation normally.
             try:

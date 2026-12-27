@@ -69,7 +69,7 @@ def retrieve_content(
     question: str,
     top_k: int = 10,
     kb_id: Optional[str] = None,
-    *, knowledge_base_id=None, hydrate=False, db=None,
+    *, knowledge_base_id=None, hydrate=False, db=None, diagnostics=None,
 ) -> List[Dict[str, Any]]:
     """
     检索相关内容
@@ -84,7 +84,10 @@ def retrieve_content(
         检索结果列表
     """
     try:
-        results = search_chunks(indexNames, question, top_k, kb_id)["results"]
+        search = search_chunks(indexNames, question, top_k, kb_id)
+        if diagnostics is not None:
+            diagnostics.update({k: search.get(k) for k in ("retrieval_method", "reranked", "warning")})
+        results = search["results"]
         from core.database import SessionLocal
         from service.document_assets import enrich_chunks
         with (nullcontext(db) if db is not None else SessionLocal()) as session:
@@ -135,7 +138,7 @@ def retrieve_from_knowledge_base(
     kb_name: str,
     question: str,
     top_k: int = 10,
-    *, user_id=None, knowledge_base_id=None,
+    *, user_id=None, knowledge_base_id=None, diagnostics=None,
 ) -> List[Dict[str, Any]]:
     """
     从知识库检索内容
@@ -156,7 +159,7 @@ def retrieve_from_knowledge_base(
             if knowledge_base_id is not None and str(kb.id) != str(knowledge_base_id):
                 raise ValueError("知识库身份与已授权研究范围不一致")
             return retrieve_content(collection_for_name(kb.name), question, top_k,
-                                    knowledge_base_id=kb.id, hydrate=True, db=db)
+                                    knowledge_base_id=kb.id, hydrate=True, db=db, diagnostics=diagnostics)
     if knowledge_base_id is not None:
         raise ValueError("读取结构化文献资产需要真实用户身份")
     # Legacy internal callers retain text retrieval; no full asset hydration.

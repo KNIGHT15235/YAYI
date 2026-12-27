@@ -35,6 +35,17 @@ export interface ClaimEvidenceLink {
   document_version?: number | string
 }
 
+interface UnitCheck {
+  relation: 'supports' | 'contradicts' | 'insufficient' | 'unreadable'
+  reason: string
+}
+
+interface ClaimDetails {
+  assertion_checks?: (UnitCheck & { assertion_id: string; text: string })[]
+  location_checks?: (UnitCheck & { location_id: string; evidence_id: string; excerpt?: string })[]
+  evidence_checks?: (UnitCheck & { evidence_id: string })[]
+}
+
 export interface Claim {
   claim_id: string
   section_id?: string
@@ -43,6 +54,7 @@ export interface Claim {
   verification_status?: string
   reason?: string
   evidence_links?: ClaimEvidenceLink[]
+  review_details?: ClaimDetails
 }
 
 export interface ClaimVerification {
@@ -54,7 +66,41 @@ export interface ClaimVerification {
   insufficient?: number
   unverified?: number
   coverage?: number
-  results?: { claim_id: string; status: string; reason?: string }[]
+  results?: (ClaimDetails & { claim_id: string; status: string; reason?: string })[]
+}
+
+/** A new draft can keep the same claim id. Never reuse a verdict for its old text. */
+export function claimReview(claim: Claim, verification?: ClaimVerification) {
+  if (claim.verification_status === 'pending') {
+    return { status: 'pending', reason: claim.reason, flags: [] }
+  }
+  const result = verification?.results?.find(r => r.claim_id === claim.claim_id)
+  const details = claim.review_details ?? result
+  const status = claim.verification_status || result?.status || 'unverified'
+  const flags: { label: string; text?: string; reason: string; href?: string }[] = []
+  if (status !== 'supported') {
+    for (const item of details?.assertion_checks || []) {
+      if (item.relation !== 'supports') {
+        flags.push({ label: item.relation === 'contradicts' ? '与证据冲突' : '待核对子句',
+          text: item.text, reason: item.reason })
+      }
+    }
+    for (const item of details?.location_checks || []) {
+      if (item.relation === 'supports') continue
+      const match = /^L([1-9]\d*)$/.exec(item.location_id)
+      const index = match ? Number(match[1]) - 1 : -1
+      const linked = claim.evidence_links?.[index]?.evidence_id === item.evidence_id
+        && claim.evidence_ids.includes(item.evidence_id)
+      flags.push({ label: linked ? `核对引用 ${index + 1}` : '待核对位置', reason: item.reason,
+        text: item.excerpt, href: linked ? `#claim-evidence:${encodeURIComponent(claim.claim_id)}:${index}` : undefined })
+    }
+    for (const item of details?.evidence_checks || []) {
+      if (item.relation === 'supports') continue
+      const index = claim.evidence_ids.indexOf(item.evidence_id)
+      if (index >= 0) flags.push({ label: `核对来源 ${index + 1}`, reason: item.reason })
+    }
+  }
+  return { status, reason: claim.reason || result?.reason, flags }
 }
 
 export interface ScienceResearchData {

@@ -14,6 +14,9 @@ from .evidence import (ensure_science_state, register_evidence, stable_id,
                        render_science_report, validate_citations, research_sources, evidence_quote_candidates)
 from .review_quality import build_review_materials, validate_review_response, REVIEW_CONTRACT_VERSION
 from .manual_review import initialize_manual_review, update_manual_progress
+from .repair_policy import (claim_search_allowed, conflict_findings, conflict_targets, has_conflict,
+                            location_error, positive_requirements, prior_queries, record_decision,
+                            review_candidates, search_key)
 
 SCIENCE_SYSTEM = (
     "你是严谨的科研文献助手。只依据提供的真实来源，明确区分摘要、全文、元数据与推断。"
@@ -95,7 +98,8 @@ def evidence_input(state, ids=None, limit=1800, max_content_chars=120000):
 
 
 QUANTITATIVE_METRIC_PATTERN = (
-    r"F1|IoU|精度|准确率|召回率|定量|量化|性能排名|性能比较|性能对比|实验结果对比|"
+    r"(?<![A-Za-z0-9_])(?:F1|IoU|AUROC|AUC|AUPRC|RMSE|MAE|mAP)(?![A-Za-z0-9_])|"
+    r"精度|准确率|召回率|定量|量化|性能排名|性能比较|性能对比|实验结果对比|"
     r"benchmark|accuracy|quantitative|performance\s+(?:compar|rank)|"
     # ASCII token boundaries also accept metrics embedded in Chinese sentences.
     r"(?<![A-Za-z0-9_])(?:recall|precision)\s*@\s*(?:\d+|k)(?![A-Za-z0-9_])|"
@@ -108,7 +112,7 @@ QUANTITATIVE_METRIC_PATTERN = (
 def research_scope(query):
     """Only explicit user wording defines required scope, never generated hypotheses."""
     years = [int(y) for y in re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", query)]
-    quantitative = bool(re.search(QUANTITATIVE_METRIC_PATTERN, query, re.I))
+    quantitative = bool(re.search(QUANTITATIVE_METRIC_PATTERN, positive_requirements(query), re.I))
     return {"user_query": query, "year_range": [min(years), max(years)] if len(years) >= 2 else None,
             "requires_quantitative_comparison": quantitative,
             "hypotheses_are_optional": True}
@@ -125,7 +129,7 @@ def outside_requested_years(text, scope):
                 or re.search(rf"{bounds[1]}\s*年?\s*(?:之后|以后)", text))
 
 
-def classify_research_gaps(reflection, query):
+def classify_research_gaps(reflection, query, *, approved_tasks=None):
     """A generated hypothesis/optional metric cannot veto a scoped literature review.
 
     Core gaps must identify an explicit user requirement using an exact quote.
@@ -145,9 +149,18 @@ def classify_research_gaps(reflection, query):
             QUANTITATIVE_METRIC_PATTERN + r"|性能|排名|数值|指标数字|performance",
             description, re.I)) and not scope["requires_quantitative_comparison"]
         hypothetical = kind == "hypothesis" or bool(re.search(r"假设.{0,20}(?:未|无法|不能|缺乏).{0,8}(?:验证|证实)", description))
-        explicit = len(quote.strip()) >= 4 and quote in query
+        quote = quote.strip()
+        # A complete short metric such as "F1" is a valid verbatim requirement.
+        requested = positive_requirements(query)
+        if re.fullmatch(QUANTITATIVE_METRIC_PATTERN, quote, re.I):
+            explicit = any(m.group() == quote for m in re.finditer(QUANTITATIVE_METRIC_PATTERN, requested, re.I))
+        else:
+            explicit = len(quote) >= 4 and quote in requested
         allowed_kind = kind == "topic_coverage" or (kind == "required_comparison" and scope["requires_quantitative_comparison"])
         if description and explicit and allowed_kind and not optional_metric and not hypothetical and not outside_requested_years(description, scope):
+            if len(critical) >= 3:
+                limitations.append(description)
+                continue
             critical.append(description)
             # Diagnostic reasons may name evidence IDs or narrate long failures.
             # Keep them as audit context, never turn them into provider queries.
@@ -156,7 +169,12 @@ def classify_research_gaps(reflection, query):
                 proposed = []
             approved = [item.strip()[:300] for item in proposed if isinstance(item, str)
                         and item.strip() and not outside_requested_years(item, scope)][:2]
-            queries.extend(approved or [query])
+            for proposed_query in approved or [query]:
+                if proposed_query not in queries and len(queries) < 3:
+                    queries.append(proposed_query)
+                    if approved_tasks is not None:
+                        approved_tasks.append({"kind": kind, "reason": description,
+                                               "query": proposed_query, "user_requirement_quote": quote})
         elif description:
             limitations.append(description)
     return critical[:3], list(dict.fromkeys(limitations)), list(dict.fromkeys(queries))[:3]
@@ -243,6 +261,7 @@ sections 共6项，至少覆盖范围与术语、方法分类、方法与证据�
 
 async def scout_science(agent, state):
     ensure_science_state(state)
+    initial_evidence = set(state["evidence_ledger"])
     supplementary = state.get("phase") == "re_researching"
     emit_step(agent, state, "searching", "补充科研证据" if supplementary else "检索并核对真实学术文献")
     tasks = (state.get("active_retrieval_tasks") or []) if supplementary else state.get("research_tasks", [])
@@ -256,11 +275,16 @@ async def scout_science(agent, state):
         except Exception as exc:
             state["literature_errors"].append({"reason": f"文献检索失败: {type(exc).__name__}: {str(exc)[:250]}"})
             agent.add_message(state, "warning", {"content": "学术文献检索未全部完成，保留已有来源并记录证据缺口。"})
+    local_calls = []
     if state.get("search_local"):
         for query in queries[:8]:
-            for result in await agent._execute_local_search(query, kb_name=state.get("kb_name"),
-                                                           user_id=state.get("_user_id"),
-                                                           knowledge_base_id=state.get("knowledge_base_id")):
+            diagnostic = {}
+            results = await agent._execute_local_search(query, kb_name=state.get("kb_name"),
+                                                        user_id=state.get("_user_id"),
+                                                        knowledge_base_id=state.get("knowledge_base_id"),
+                                                        diagnostics=diagnostic)
+            local_calls.append({**diagnostic, "chunks": len(results)})
+            for result in results:
                 local = {**result, "title": result.get("title") or result.get("document_name"),
                          "content": result.get("content_with_weight") or result.get("content") or result.get("summary", ""),
                          "url": result.get("download_url") or result.get("url", ""),
@@ -271,6 +295,17 @@ async def scout_science(agent, state):
                 for field, source in (("task_ids", "task_id"), ("section_ids", "section_id"), ("question_ids", "question_id")):
                     links[field] = list(dict.fromkeys(links.get(field, []) + [t[source] for t in related if t.get(source)]))
     ledger = state["evidence_ledger"]
+    failures = sum(bool(d.get("error")) for d in local_calls)
+    for note in dict.fromkeys(d["warning"] for d in local_calls if d.get("warning")):
+        agent.add_message(state, "warning", {"content": note})
+    if failures:
+        agent.add_message(state, "warning", {"content": "本地文献检索部分请求失败，不能据此断定没有相关文献。"})
+        if failures == len(local_calls) and not state.get("search_web", True):
+            record_decision(state, "retrieval", "unavailable", local=local_calls)
+            raise RuntimeError("本地检索服务不可用。请恢复服务后继续当前检索阶段。")
+    record_decision(state, "retrieval", "supplement" if supplementary else "initial", local=local_calls,
+                    origin=state.get("supplementary_origin") if supplementary else "planner",
+                    new_evidence=len(set(ledger) - initial_evidence), total_evidence=len(ledger))
     state["facts"] = [{"id": e["evidence_id"], "evidence_id": e["evidence_id"], "source_id": e["source_id"],
                        "content": e["content"] or e["title"], "source_url": e["url"], "source_name": e["title"],
                        "source_type": "paper", "credibility_score": None, "year": e.get("year"),
@@ -368,6 +403,8 @@ async def verify_science_hypotheses(agent, state):
     """Analysis owns semantic coverage; optional hypotheses never authorize searches."""
     ensure_science_state(state)
     assessment = assess_evidence(state)
+    conflicts = conflict_targets(state)
+    state["conflict_reviews"] = []
     # An omitted/failed result in a new retrieval round must not inherit an old
     # supported verdict or insights which have not been reassessed.
     for hypothesis in state.get("hypotheses", []):
@@ -395,6 +432,22 @@ kind 仅为 topic_coverage（缺少明确要求的主题材料）或 required_co
 必须给每章选择直接相关的证据，中文问题可以对应英文摘要；不能机械平均分配来源。
 search_queries 与 description 分开：只给与缺口直接相关、适合公开文献搜索的短查询，不复制诊断段落，不包含内部 evidence_id/ev_ 标记或任务ID。
 用户问题：""" + state["query"] + "\n章节：" + json.dumps(state.get("outline", []), ensure_ascii=False) + "\n假设：" + json.dumps(state.get("hypotheses", []), ensure_ascii=False) + "\n证据：" + json.dumps(evidence_input(state, limit=900), ensure_ascii=False)
+        if conflicts:
+            # Reserve context for the actual disputed sources. The corpus-wide
+            # summary can truncate long papers before the relevant passage.
+            ids = list(dict.fromkeys(eid for target in conflicts for eid in target["evidence_ids"]))
+            focused = build_review_materials(evidence_input(state, ids, limit=12000, max_content_chars=36000))
+            complete = {m["evidence_id"] for m in focused if m["availability"]["content_available"]
+                        and not m["text_truncated"]}
+            for target in conflicts:
+                visible = complete | {e["evidence_id"] for e in target["excerpts"]}
+                target["readable"] = set(target["evidence_ids"]).issubset(visible)
+            prompt += ("\n以下声明存在冲突。仅核对指定证据中的数据集、划分、指标定义和实验条件，"
+                       "不可为了支持原结论发起搜索。请额外返回 conflict_reviews 数组，每项含 claim_id、"
+                       "原声明的全部 evidence_ids、decision（different_settings/conflict/incorrect_statement）、"
+                       "reason（指出冲突与可保留的限定条件）。无法区分就保留分歧。"
+                       + json.dumps(conflicts, ensure_ascii=False)
+                       + "\n冲突原文：" + json.dumps(focused, ensure_ascii=False))
         try:
             reflection = await json_call(agent, prompt)
             if not isinstance(reflection.get("critical_gaps"), list) or not isinstance(reflection.get("limitations", []), list):
@@ -415,7 +468,10 @@ search_queries 与 description 分开：只给与缺口直接相关、适合公�
                 old_hypotheses[result["id"]].update(status=status, evidence=ids, evidence_ids=ids, reason=result.get("reason", ""))
             state["insights"] = [r.get("text", "") for r in reflection.get("insights", []) if isinstance(r, dict) and r.get("text") and any(i in state["evidence_ledger"] for i in r.get("evidence_ids", []))]
             state["research_insights"] = reflection.get("insights", [])
-            gaps, limitations, suggested_queries = classify_research_gaps(reflection, state["query"])
+            state["conflict_reviews"] = conflict_findings(conflicts, reflection)
+            assessment["topic_tasks"] = []
+            gaps, limitations, suggested_queries = classify_research_gaps(
+                reflection, state["query"], approved_tasks=assessment["topic_tasks"])
             assessment["limitations"] = limitations
             assessment["topic_gaps"] = gaps
             assessment["topic_queries"] = suggested_queries
@@ -498,21 +554,21 @@ def authorize_analysis_search(agent, state, assessment):
         return False, "analysis_budget_exhausted"
     if not retrieval_available(state):
         return False, "retrieval_unavailable"
-    from .science_retrieval import focus_query, query_key
-    retrieval = {**state.get("science_retrieval", {}), "original_query": state["query"]}
     history = state.setdefault("analysis_search_history", [])
-    used = {query_key(focus_query(retrieval, t["query"]) or "__initial__") for t in history}
+    used = prior_queries(state)
+    anchors = {t["query"]: t["user_requirement_quote"] for t in assessment.get("topic_tasks", [])}
     candidates = assessment.get("topic_queries") or []
     if not candidates:
         focus = "原始研究 摘要 方法 局限" if not history else "系统综述 评价设置 反例 原始文献"
         candidates = [state["query"] + " " + focus]
     tasks = []
     for query in candidates:
-        key = query_key(focus_query(retrieval, query) or "__initial__")
-        if key in used:
+        key = search_key(state, query)
+        if not key or key in used:
             continue
         tasks.append({"task_id": stable_id("analysis_search_", key), "query": query,
-                      "query_key": key, "origin": "analysis", "reason": assessment["missing_questions"]})
+                      "query_key": key, "origin": "analysis", "reason": assessment["missing_questions"],
+                      "user_requirement_quote": anchors.get(query, "")})
         used.add(key)
     if not tasks:
         return False, "no_progress"
@@ -539,6 +595,7 @@ async def analyze_science(agent, state):
                      quality_dimensions={}, quality_review_status="unconfirmed", quality_review_note=note,
                      unresolved_issues=max(1, state.get("unresolved_issues", 0)))
         set_research_outcome(state, "completed_with_warnings", "unconfirmed", "analysis_unavailable")
+        record_decision(state, "analysis", "stop", reason="analysis_unavailable")
         if state.get("claims") and state.get("science_sections"):
             render_science_report(state)
         else:
@@ -557,7 +614,14 @@ async def analyze_science(agent, state):
     state["analysis_decision"] = "pass" if assessment["sufficient"] else "retrieve"
     if assessment["sufficient"]:
         state.pop("analysis_stop_reason", None)
-    if not assessment["sufficient"]:
+    if state.get("claims") and state.get("analysis_continuation") == "revising":
+        # The post-draft branch must return to revision. Re-entering the
+        # pre-draft search loop here would spend another round on the same gap.
+        state.pop("reanalysis_claim_ids", None)
+        if not assessment["sufficient"]:
+            assessment["degraded"] = True
+            state["analysis_decision"] = "degraded"
+    elif not assessment["sufficient"]:
         authorized, reason = authorize_analysis_search(agent, state, assessment)
         if not authorized:
             state["analysis_stop_reason"] = reason
@@ -574,6 +638,8 @@ async def analyze_science(agent, state):
             else:
                 assessment["degraded"] = True
                 state["analysis_decision"] = "degraded"
+    record_decision(state, "analysis", state["analysis_decision"],
+                    missing=len(assessment["missing_questions"]), conflicts=len(state["conflict_reviews"]))
     emit_step(agent, state, "analyzing", "科研证据与图谱分析完成", "completed", entities_count=len(state["knowledge_graph"]["nodes"]))
     return state
 
@@ -829,6 +895,26 @@ status为 supported/contradicted/mixed/insufficient；每条必须有具体依�
         return False
 
 
+def _invalidate_revised_review(state):
+    """Only unchanged paragraphs keep their checks. Never edit archived results."""
+    claims = state["claims"]
+    pending = {c["claim_id"] for c in claims if c.get("verification_status", "pending") == "pending"}
+    counts = Counter(c.get("verification_status", "pending") for c in claims)
+    checked = len(claims) - counts["pending"] - counts["unverified"]
+    current = [{"claim_id": c["claim_id"], "status": c["verification_status"], "reason": c.get("reason", ""),
+                **(c.get("review_details") or {})} for c in claims if c["claim_id"] not in pending]
+    state["claim_verification"] = {"total": len(claims), "checked": checked, "skipped": len(claims) - checked,
+        "coverage": checked / len(claims) if claims else 0, "results": current,
+        **{key: counts[key] for key in ("supported", "contradicted", "insufficient", "unverified", "pending")}}
+    state["critic_feedback"] = [item for item in state.get("critic_feedback", []) if item.get("claim_id") not in pending]
+    state.update(task_coverage_review={"status": "unconfirmed"}, quality_score=None, quality_dimensions={},
+                 quality_review_status="unconfirmed", quality_review_note="修订后的正文或引用尚待复核。")
+    verdict = "needs_revision" if counts["contradicted"] or counts["insufficient"] else "unconfirmed"
+    state["unresolved_issues"] = len(claims) - counts["supported"] + len(
+        state.get("evidence_assessment", {}).get("missing_questions", []))
+    set_research_outcome(state, "pending", verdict, "")
+
+
 async def revise_science(agent, state):
     manual = state.get("manual_review_request") or {}
     if manual.get("notes"):
@@ -853,6 +939,9 @@ evidence_link_errors.rejected记录上次失败引用；不要重复拼写其中
 只允许证据已有的真实locator/asset_id；图像尚未视觉核验时不能生成图中数据。
 必须覆盖每个原claim_id。范围说明以用户任务为依据；明确标为本文建议的研究方向不是已经证实的外部结论。
 问题：""" + json.dumps(problems, ensure_ascii=False) + "\n任务范围与服务端统计：" + json.dumps(review_context(state), ensure_ascii=False) + "\n可用证据：" + json.dumps(evidence_input(state, limit=1800), ensure_ascii=False)
+    if state.get("conflict_reviews"):
+        prompt += ("\n冲突复核意见（仅供修订，事实仍须回到原文，条件不同时不可直接比较）：" +
+                   json.dumps(state["conflict_reviews"], ensure_ascii=False))
     if coverage_requests:
         prompt += ("\nReview 指出的任务覆盖缺口：" + json.dumps(coverage_requests, ensure_ascii=False)
                    + "\n补充这些明确要求的主题；有证据则补充判断，仍缺证则明确说明，不编造结论。"
@@ -882,6 +971,7 @@ evidence_link_errors.rejected记录上次失败引用；不要重复拼写其中
                    "不在 targets 中的段落，仅按其各自的审核错误修复，不得把这份定向意见套用到其他声明。"
                    "人工意见不是新文献证据；一切修改仍须依原始证据，不支持时明确限定或说明未知。"
                    "年份样本证据只能写该年份已有工作，不能保留缺乏起源依据的‘在某年后被引入’。")
+    initial_claims = [(c["claim_text"], c.get("evidence_links")) for c in state["claims"]]
     revised_ids = set()
     try:
         result = await json_call(agent, prompt, stage="revision", use_cache=False)
@@ -889,10 +979,12 @@ evidence_link_errors.rejected记录上次失败引用；不要重复拼写其中
         edits = {r.get("claim_id"): r for r in result.get("revisions", []) if isinstance(r, dict) and r.get("claim_id") in allowed_ids}
         for ordinal, claim in enumerate(state["claims"]):
             edit = edits.get(claim["claim_id"])
-            if not edit or not edit.get("text"):
+            if not edit or not isinstance(edit.get("text"), str) or not edit["text"].strip():
                 continue
             replacement = normalize_paragraph(state, edit["text"], edit.get("evidence_ids"), claim["section_id"], ordinal,
                                               evidence_links=edit.get("evidence_links"))
+            if not replacement["claim_text"]:
+                continue
             replacement["claim_id"] = claim["claim_id"]
             claim.clear()
             claim.update(replacement)
@@ -912,6 +1004,8 @@ evidence_link_errors.rejected记录上次失败引用；不要重复拼写其中
     except Exception as exc:
         state["errors"].append(f"科研修订失败: {type(exc).__name__}")
         agent.add_message(state, "warning", {"content": "修订请求未成功，保留原稿及待核验状态。"})
+    if revised_ids or len(state["claims"]) != len(initial_claims):
+        _invalidate_revised_review(state)
     if manual_active:
         if requested_ids:
             # A claim-scoped edit does not authorize a separate, full-hypothesis
@@ -922,11 +1016,16 @@ evidence_link_errors.rejected记录上次失败引用；不要重复拼写其中
             await review_hypotheses_with_notes(agent, state, manual)
     if manual.get("notes"):
         update_manual_progress(state, manual, revised_ids=revised_ids)
+    changed = initial_claims != [(c["claim_text"], c.get("evidence_links")) for c in state["claims"]]
+    record_decision(state, "revision", "updated" if changed else "unchanged",
+                    targets=len(problems), additions=len(state["claims"]) - len(initial_claims))
+    state.pop("conflict_reviews", None)
     render_science_report(state)
     for section in state["science_sections"]:
         state["draft_sections"][section["id"]] = "\n\n".join(render_claim(state, c) for c in state["claims"] if c["section_id"] == section["id"])
     state["citation_errors"] = validate_citations(state)
-    agent.add_message(state, "revision_complete", {"content": state["final_report"], "claims": state["claims"]})
+    agent.add_message(state, "revision_complete", {"content": state["final_report"], "claims": state["claims"],
+                                                    "claim_verification": state.get("claim_verification", {})})
     agent.add_message(state, "report_draft", {"content": state["final_report"], "references_count": len(state["references"])})
     state["phase"] = "reviewing"
     return state
@@ -942,13 +1041,14 @@ def migrate_science_policy(state):
     profile = state["research_profile"]
     if profile.get("supplementary_policy") == "review_only":
         profile["max_analysis_search_rounds"] = defaults["max_analysis_search_rounds"]
-    profile["supplementary_policy"] = "dual_loop"
+    profile["supplementary_policy"] = defaults["supplementary_policy"]
+    profile.setdefault("max_review_search_rounds", defaults["max_review_search_rounds"])
     profile.setdefault("max_analysis_search_rounds", defaults["max_analysis_search_rounds"])
     profile.setdefault("science_retrieval", defaults["science_retrieval"])
     if state.get("_next_step", state.get("phase")) == "re_researching":
         state.update(return_phase="analyzing")
         state.setdefault("analysis_continuation", "revising" if state.get("claims") else "writing")
-    state["supplementary_policy_version"] = "dual_loop_v2"
+    state["supplementary_policy_version"] = "requirement_gated_v3"
     return state
 
 
@@ -980,7 +1080,10 @@ async def review_search_tasks(agent, state, issues):
     state["review_repair_actions"] = []
     tasks = []
     required = assessment["required_evidence"]
-    if assessment["available_sources"] < required["min_sources"] or not assessment["content_evidence_ids"]:
+    # Only preflight and legacy drafts without a prior analysis can request a
+    # generic corpus top-up. A new draft must identify a missing requirement.
+    if (not state.get("claims") or state.get("analysis_decision", "pending") == "pending") and (
+            assessment["available_sources"] < required["min_sources"] or not assessment["content_evidence_ids"]):
         tasks.append({"kind": "corpus_coverage", "reason": "；".join(assessment["missing_questions"]),
                       "query": state["query"] + " 相关论文 原始摘要 方法与局限", "claim_id": None,
                       "section_id": None, "user_requirement_quote": state["query"]})
@@ -991,15 +1094,23 @@ Analysis 只提供写前分析的候选缺口；本轮Review必须独立确认�
 不因可选假设未证实而搜索到其成立。证据相互矛盾需reanalyze；表述问题revise；核验服务失败retry而不是改写事实。
 对失败段落：无关或擅自新增的数字、排名、范围外结论，应修订删除/收窄，不补检为它找理由。
 只有回答用户明确要求必需且当前证据缺失时才 action=search；已有来源够用则 action=revise。
-每项 search 必须附用户原文逐字引文 user_requirement_quote，至少4字；不得扩大原主题/年份。
+每项 search 必须附用户原文逐字引文 user_requirement_quote，至少4字或完整量化指标；不得扩大原主题/年份。
+已有原文但写漏的要点直接修订；仅在确实缺少必要证据时列为 critical_gaps，并附中性检索词 search_queries。
+已被原文反驳、引用错位、擅自声称领先的段落不得通过补检为原文辩护。检索词不得包含待证实的结果数字。
 query 为针对缺失证据的真实检索词，可追溯论文题名/DOI或查反例；不得编造不存在的论文。
 只检查提供的证据，不能把未取得的全文当作已读。critical_gaps 仅限用户明确要求的 topic_coverage 或 required_comparison。
-输出 JSON：{"critical_gaps":[{"kind":"topic_coverage|required_comparison","description":"遗漏的必要问题", "user_requirement_quote":"用户原文", "section_id":"现有章节id"}],
+输出 JSON：{"critical_gaps":[{"kind":"topic_coverage|required_comparison","description":"遗漏的必要问题", "user_requirement_quote":"用户原文", "section_id":"现有章节id","search_queries":["中性检索词"]}],
+"omitted_sections":[{"user_requirement_quote":"有材料但漏写的用户要求","section_id":"现有章节id"}],
 "search_tasks":[{"kind":"claim_evidence|topic_coverage|required_comparison", "action":"search|revise|reanalyze|retry", "claim_id":"关联段落id，可空", "section_id":"现有章节id，可空", "reason":"为什么需要", "user_requirement_quote":"用户原文", "query":"定向检索词"}]}。
-若覆盖充分且无需补检，两数组均为空。
+若覆盖充分且无需补检或修订，各数组均为空。
 用户问题：""" + state["query"] + "\n范围：" + json.dumps(research_scope(state["query"]), ensure_ascii=False)
         prompt += "\n大纲：" + json.dumps(state.get("outline", []), ensure_ascii=False)
-        prompt += "\n段落与逐段结果：" + json.dumps(state["claims"], ensure_ascii=False)
+        # Coverage needs claims and verdicts, not another copy of all excerpts,
+        # raw asset locators, and per-assertion reasoning.
+        review_rows = [{key: row.get(key) for key in (
+            "claim_id", "section_id", "claim_text", "evidence_ids", "verification_status", "reason"
+        )} for row in state["claims"]]
+        prompt += "\n段落与逐段结果：" + json.dumps(review_rows, ensure_ascii=False)
         prompt += "\n候选缺口（可否决，不是已批准任务）：" + json.dumps(state["review_candidate_gaps"], ensure_ascii=False)
         prompt += "\n确定性语料覆盖：" + json.dumps(assessment, ensure_ascii=False)
         prompt += "\n可用来源：" + json.dumps(evidence_input(state, limit=500), ensure_ascii=False)
@@ -1007,17 +1118,25 @@ query 为针对缺失证据的真实检索词，可追溯论文题名/DOI或查�
             decision = await json_call(agent, prompt, use_cache=False)
             if not isinstance(decision.get("critical_gaps"), list) or not isinstance(decision.get("search_tasks"), list):
                 raise ValueError("任务覆盖审核未返回有效决策")
-            gaps, limitations, searches = classify_research_gaps(decision, state["query"])
+            proposed = []
+            gaps, limitations, searches = classify_research_gaps(decision, state["query"], approved_tasks=proposed)
             assessment["topic_gaps"] = gaps
             assessment["topic_queries"] = searches
             assessment["limitations"] = list(dict.fromkeys(assessment["limitations"] + limitations))
-            coverage_gaps = gaps
-            if gaps:
+            coverage_gaps = list(gaps)
+            sections = {s["id"] for s in state.get("outline", [])}
+            if not isinstance(decision.get("omitted_sections", []), list):
+                raise ValueError("覆盖审核缺少有效章节列表")
+            for omitted in decision.get("omitted_sections", []):
+                if not isinstance(omitted, dict) or omitted.get("section_id") not in sections:
+                    raise ValueError("覆盖审核引用了未知章节")
+                quote = omitted.get("user_requirement_quote")
+                if isinstance(quote, str) and quote.strip() and quote in positive_requirements(state["query"]):
+                    coverage_gaps.append("用已有证据补写用户要求：" + quote)
+            if coverage_gaps:
                 assessment["sufficient"] = False
-                assessment["missing_questions"] = list(dict.fromkeys(assessment["missing_questions"] + gaps))
-                tasks.extend({"kind": "topic_coverage", "reason": gap, "query": query,
-                              "claim_id": None, "section_id": None, "user_requirement_quote": state["query"]}
-                             for gap, query in zip(gaps, searches))
+                assessment["missing_questions"] = list(dict.fromkeys(assessment["missing_questions"] + coverage_gaps))
+                tasks.extend({**task, "claim_id": None, "section_id": None} for task in proposed)
             claims = {c["claim_id"]: c for c in state["claims"]}
             for item in decision["search_tasks"]:
                 if not isinstance(item, dict):
@@ -1032,7 +1151,8 @@ query 为针对缺失证据的真实检索词，可追溯论文题名/DOI或查�
                     continue
                 reason, query, quote = (str(item.get(key) or "").strip() for key in ("reason", "query", "user_requirement_quote"))
                 kind = item.get("kind")
-                if kind == "claim_evidence" and (not claim or claim.get("verification_status") not in {"insufficient", "contradicted"}):
+                if (kind == "claim_evidence" or item.get("claim_id")) and not claim_search_allowed(
+                        claim, quantitative=research_scope(state["query"])["requires_quantitative_comparison"]):
                     continue
                 valid, _, _ = classify_research_gaps({"critical_gaps": [{
                     "kind": "topic_coverage" if kind == "claim_evidence" else kind,
@@ -1043,7 +1163,7 @@ query 为针对缺失证据的真实检索词，可追溯论文题名/DOI或查�
                               "claim_id": claim["claim_id"] if claim else None,
                               "section_id": claim["section_id"] if claim else item.get("section_id"),
                               "user_requirement_quote": quote})
-            state["task_coverage_review"] = {"status": "confirmed", "gaps": gaps}
+            state["task_coverage_review"] = {"status": "confirmed", "gaps": coverage_gaps}
         except Exception as exc:
             state["task_coverage_review"] = {"status": "unconfirmed", "reason": type(exc).__name__}
             agent.add_message(state, "warning", {"content": "任务覆盖审核未完成，不能将本轮标为全部审核通过。"})
@@ -1054,31 +1174,15 @@ query 为针对缺失证据的真实检索词，可追溯论文题名/DOI或查�
         assessment["sufficient"] = False
         assessment["missing_questions"] = list(dict.fromkeys(assessment["missing_questions"] + explicit_gaps))
     state["review_revision_requests"] = list(dict.fromkeys(assessment.get("topic_gaps", []) + coverage_gaps + explicit_gaps))
-    from .science_retrieval import focus_query, query_key
-    retrieval = dict(state.get("science_retrieval") or {})
-    retrieval["original_query"] = retrieval.get("original_query") or state["query"]
-    def retrieval_key(query):
-        focus = focus_query(retrieval, query)
-        return query_key(focus) if focus else "__initial__"
-    used = {retrieval_key(t["query"]) for t in state.get("review_search_history", []) if t.get("query")}
-    # Local KB retrieval has an independent source; a web search does not
-    # imply that its corresponding local query has already run.
-    if state.get("search_web", True) and not state.get("search_local", False):
-        used.update(retrieval.get("visited", []))
-    accepted = []
-    for task in tasks:
-        key = retrieval_key(task["query"])
-        if key and key not in used:
-            task.update(query_key=key, authorized_by="review", iteration=state.get("iteration", 0))
-            accepted.append(task)
-            used.add(key)
-    state["review_search_tasks"] = accepted[:3]
+    state["review_search_tasks"] = review_candidates(state, tasks)
     return state["review_search_tasks"]
 
 
 def authorize_review_search(agent, state, tasks):
     can_search = retrieval_available(state)
-    if not tasks or not can_search or state.get("iteration", 0) >= state.get("max_iterations", 3):
+    limit = int(state.get("research_profile", {}).get("max_review_search_rounds", 1))
+    if (not tasks or not can_search or state.get("iteration", 0) >= state.get("max_iterations", 3)
+            or state.get("review_search_round", 0) >= limit):
         return False
     state["iteration"] = state.get("iteration", 0) + 1
     state["review_search_round"] = state.get("review_search_round", 0) + 1
@@ -1117,9 +1221,21 @@ async def review_science(agent, state):
     emit_step(agent, state, "reviewing", "逐段核验全部综述声明与引用")
     claims = state.get("claims", [])
     ledger = state["evidence_ledger"]
-    failures = {row["claim_id"]: row for row in validate_citations(state)}
+    from .review_quality import assertion_units, build_review_claim
+
+    resolved_links = {}
+    failures = {row["claim_id"]: row for row in validate_citations(state, resolved_links=resolved_links)}
     semaphore = asyncio.Semaphore(3)
-    batches = [claims[i:i + 5] for i in range(0, len(claims), 5)]
+    # Dense multi-citation paragraphs need more response space per claim.
+    batches, weight = [], 0
+    for claim in claims:
+        units = len(assertion_units(claim["claim_text"])) + len(claim.get("evidence_ids", []))
+        units += sum(link.get("verification") == "validated" for link in resolved_links[claim["claim_id"]])
+        if not batches or len(batches[-1]) >= 5 or weight + units > 60:
+            batches.append([])
+            weight = 0
+        batches[-1].append(claim)
+        weight += units
 
     async def check_batch(batch):
         results = []
@@ -1128,14 +1244,14 @@ async def review_science(agent, state):
             if claim["claim_id"] in failures:
                 results.append(failures[claim["claim_id"]])
             else:
-                pending.append(claim)
+                pending.append({**claim, "evidence_links": resolved_links[claim["claim_id"]]})
         if not pending:
             return results
         ids = list(dict.fromkeys(i for c in pending for i in c.get("evidence_ids", [])))
         # No report-prefix truncation: every authored paragraph is checked.
         # Source excerpts are explicit; missing details yield insufficient.
         materials = build_review_materials(evidence_input(state, ids, limit=12000))
-        prompt = """逐条审核下面科研段落是否被其引用的原始证据直接支持，不能使用外部常识补足。
+        header = """逐条审核下面科研段落是否被其引用的原始证据直接支持，不能使用外部常识补足。
 证据对象的 text 是本次已经提供的原始摘要或正文片段，必须实际阅读并核对；evidence_level=abstract 不等于只有元数据。
 evidence_links 中 chunk_only 只表示定位精度停留在片段级，缺少 quote/locator 不等于缺少 text；quote_candidates 只是原文定位摘录，不是阅读 text 的前置条件。
 仅当 text 确实为空/缺失或当前内容确实无法完成核验时才据此判 unverified；text 存在也不能自动通过，仍须逐项检查实质支持、矛盾与不足。
@@ -1164,18 +1280,21 @@ assets_omitted_for_budget表示资产未提供，不能推断其中内容；veri
    但建议夹带的外部事实、性能提升或已完成实验仍必须有证据，不能仅用“建议”字样豁免事实。
 3. 论文方法、实验数字、模型优劣、因果或泛化结论，只能依据该段引用证据逐项核对；任务范围与统计不能支持这些断言。
 若一段混合三类内容，只有所有实质判断各自有对应依据或明确保留为未知才能 supported。
-此处仅提供原文材料与服务端availability，作者的引用定位标签已独立校验，不参与判断原文是否可读。
-对每个evidence_id逐一输出evidence_checks，relation为supports/contradicts/insufficient/unreadable；availability.content_available=true时不可说没有原文，无法理解应为semantic_uncertain而非content_unavailable。
-每条claim必须输出其全部evidence_ids的check，不能添加其他ID；supported至少有直接supports且所有实质子断言均被支持，contradicted至少有明确contradicts。
-reason_code=content_checked表示已读原文并完成支撑/冲突/不足判断；content_unavailable仅限所引原文确实未提供；semantic_uncertain表示虽有原文仍无法完成语义判断。
-可选quote必须为当前呈现text或资产context_text中的连续逐字原文；不要制造摘录。
+每条段落有服务端按分句编号的 assertions 和已绑定的精确引用 locations。编号仅在本段有效，不能套用别段结果。
+逐项审核每个 assertion_id，结合整段还原主语、范围、条件和否定。分句内若有多项判断，逐项说明依据，一处缺证即不能判该子句 supports。
+逐项审核每个 location_id 是否直接支撑它所引用的子句。有 excerpt 时只按该摘录核对，周边上下文可解释术语或表头，
+不能用另一行、另一实验或同一片段别处的结果替代选中内容。无摘录而有可读资产时只核对该资产。readable=false 判 unreadable。
+整段原文能支持但选错摘录时，evidence_checks 可为 supports，location_checks 必须为 insufficient 或 contradicts，整段不得通过。
+对每个 evidence_id 逐一输出 evidence_checks。availability.content_available=true 时不能将该材料整体说成没有原文。
+每条claim的 evidence_checks、location_checks、assertion_checks 分别覆盖相应ID恰好一次，无精确定位时 location_checks=[]。各类 relation 取值 supports/contradicts/insufficient/unreadable。
+每个子句列出所用 evidence_ids 和对应的 location_ids，缺失时填 []。允许多个来源共同支撑，单个来源只需直接支撑其对应内容。
+supported 要求每个子句、每条引用及选中位置均获支持，且无多余引用；contradicted 至少有原始证据明确反驳。判定理由简短具体。
+reason_code=content_checked 表示已读原文并完成判断；content_unavailable 仅限确实没有可读材料；semantic_uncertain 表示虽有原文仍不能判断。
+evidence_checks 可选 quote 必须为当前呈现 text 或资产中的逐字原文；location_checks 如附 quote 仅可从其 excerpt 逐字摘录。
 “本次未检得”不证明领域不存在；即使检索了多篇论文也不能推断所有真实研究均未报告某结果。请将这类断言判insufficient并建议限定本次语料。
-输出JSON：{"results":[{"claim_id":"...","status":"supported|contradicted|insufficient|unverified","reason":"逐项核查依据","reason_code":"content_checked|content_unavailable|semantic_uncertain","evidence_checks":[{"evidence_id":"...","relation":"supports|contradicts|insufficient|unreadable","reason":"依据当前材料的实际判定"}]}]}。
+输出JSON：{"results":[{"claim_id":"...","status":"supported|contradicted|insufficient|unverified","reason":"摘要","reason_code":"content_checked|content_unavailable|semantic_uncertain","evidence_checks":[{"evidence_id":"...","relation":"supports","reason":"原文依据"}],"location_checks":[{"location_id":"L1","relation":"supports","reason":"定位依据"}],"assertion_checks":[{"assertion_id":"A1","relation":"supports","evidence_ids":["..."],"location_ids":["L1"],"reason":"子句依据"}]}]}。
 必须每条claim恰好输出一次，不输出总分。
-任务范围与服务端统计：""" + json.dumps(review_context(state), ensure_ascii=False) + "\n段落：" + json.dumps(
-            [{key: c.get(key) for key in ("claim_id", "section_id", "claim_text", "evidence_ids")} for c in pending], ensure_ascii=False
-        )
-        header = prompt.split("\n段落：", 1)[0]
+任务范围与服务端统计：""" + json.dumps(review_context(state), ensure_ascii=False)
         def build_prompt(items, errors=None):
             current = header
             target_ids = {c["claim_id"] for c in items} & set(manual.get("target_claim_ids") or [])
@@ -1183,7 +1302,7 @@ reason_code=content_checked表示已读原文并完成支撑/冲突/不足判断
                 current += ("\n人工指出的待解决问题（不构成文献证据）：" + json.dumps({
                     "notes": manual["notes"], "targets": [row for row in manual.get("targets", []) if row["claim_id"] in target_ids]}, ensure_ascii=False)
                     + "\n结合原始证据核对当前段落是否已解决上述具体问题；仅正文发生变化不表示问题已解决，尚未解决时判insufficient。")
-            current += "\n段落：" + json.dumps([{key: c.get(key) for key in ("claim_id", "section_id", "claim_text", "evidence_ids")} for c in items], ensure_ascii=False)
+            current += "\n段落：" + json.dumps([build_review_claim(c, materials) for c in items], ensure_ascii=False)
             if errors:
                 current += "\n契约错误（请读服务端availability并重核原文，不得为了修复契约直接改supported）：" + json.dumps(errors, ensure_ascii=False)
             required_ids = {eid for claim in items for eid in claim.get("evidence_ids", [])}
@@ -1226,7 +1345,9 @@ reason_code=content_checked表示已读原文并完成支撑/冲突/不足判断
         result = mapping.get(claim["claim_id"], {"status": "unverified", "reason": "没有核验结果"})
         claim["verification_status"] = result["status"]
         claim["reason"] = result["reason"]
-        claim["review_details"] = {key: result[key] for key in ("reason_code", "evidence_checks", "review_contract_version", "scope_errors", "contract_errors") if key in result}
+        claim["review_details"] = {key: result[key] for key in (
+            "reason_code", "evidence_checks", "assertion_checks", "location_checks",
+            "review_contract_version", "scope_errors", "contract_errors") if key in result}
     manual = state.get("manual_review_request") or {}
     if manual.get("notes"):
         initialize_manual_review(state, manual)
@@ -1254,13 +1375,11 @@ reason_code=content_checked表示已读原文并完成支撑/冲突/不足判断
         dimensions, score = {}, None
     else:
         supported_ratio = counts["supported"] / len(claims)
-        # Explicit rubric based on checked claims; not an unvalidated model score.
-        source_score = round(1 + 9 * supported_ratio, 2)
-        logic_score = round(1 + 9 * (1 - counts["contradicted"] / len(claims)), 2)
-        dimensions = {"source_completeness": source_score, "logical_rigor": logic_score,
-                      "objectivity": source_score, "timeliness": 10.0,
-                      "completeness": 10.0 if state.get("evidence_assessment", {}).get("sufficient") else 5.0}
-        score = agent._weighted_score(dimensions)
+        # A descriptive 1–10 indicator, never an independent evaluation or
+        # evidence that timeliness/objectivity (industry criteria) was assessed.
+        dimensions = {"claim_support": round(1 + 9 * supported_ratio, 2),
+                      "task_coverage": 10.0 if assessment.get("sufficient") else 1.0}
+        score = round(sum(dimensions.values()) / len(dimensions), 2)
     state.update(quality_score=score, quality_dimensions=dimensions,
                  quality_review_status="unconfirmed" if unconfirmed else "confirmed",
                  quality_review_note="人工提出的定向修订或假设理由复核尚未完成。" if manual_pending else
@@ -1270,7 +1389,7 @@ reason_code=content_checked表示已读原文并完成支撑/冲突/不足判断
     state["review_verdict"] = verdict
     agent.add_message(state, "claim_verification", {**verification, "claims": claims})
     agent.add_message(state, "review", {"verdict": verdict, "quality_score": score,
-                      "dimension_scores": dimensions, "score_weights": agent.SCORE_WEIGHTS,
+                      "dimension_scores": dimensions, "score_weights": {"claim_support": 0.5, "task_coverage": 0.5},
                       "quality_review_status": state["quality_review_status"], "issues_count": len(issues),
                       "major_issues": len(issues), "summary": f"逐条核验 {checked}/{len(claims)}；支持 {counts['supported']}，待处理 {len(issues)}。",
                       "quality_review_note": state["quality_review_note"], "claim_verification": verification,
@@ -1293,11 +1412,10 @@ reason_code=content_checked表示已读原文并完成支撑/冲突/不足判断
         else:
             state["phase"] = "completed"
             set_research_outcome(state, "completed_with_warnings", "unconfirmed", "review_unavailable")
-    elif authorize_review_search(agent, state, tasks):
-        pass
     else:
-        conflict_ids = {c["claim_id"] for c in claims if c["verification_status"] == "contradicted"}
-        conflict_ids.update(a["claim_id"] for a in state.get("review_repair_actions", []) if a["action"] == "reanalyze")
+        conflict_ids = {c["claim_id"] for c in claims if has_conflict(c)}
+        proposed_reanalysis = {a["claim_id"] for a in state.get("review_repair_actions", []) if a["action"] == "reanalyze"}
+        conflict_ids.update(c["claim_id"] for c in claims if c["claim_id"] in proposed_reanalysis and not location_error(c))
         conflict_key = stable_id("conflict_", json.dumps([
             (c["claim_id"], c["claim_text"], [(eid, ledger.get(eid, {}).get("content_hash")) for eid in c.get("evidence_ids", [])])
             for c in claims if c["claim_id"] in conflict_ids], sort_keys=True))
@@ -1306,11 +1424,20 @@ reason_code=content_checked表示已读原文并完成支撑/冲突/不足判断
             history.append(conflict_key)
             state["iteration"] = state.get("iteration", 0) + 1
             state.update(phase="analyzing", analysis_continuation="revising", reanalysis_claim_ids=sorted(conflict_ids))
-        elif not issues and not state.get("review_revision_requests") and not manual_pending:
+        elif authorize_review_search(agent, state, tasks):
+            pass
+        elif ((not issues and not state.get("review_revision_requests") and not manual_pending)
+              or (state.get("decision_trace") and state["decision_trace"][-1]["node"] == "revision"
+                  and state["decision_trace"][-1]["outcome"] == "unchanged")):
             state["phase"] = "completed"
             set_research_outcome(state, "completed_with_warnings", verdict, "no_progress")
         else:
             state["iteration"] = state.get("iteration", 0) + 1
             state["phase"] = "revising"
+    route = {"review_retry": "retry", "re_researching": "retrieve", "analyzing": "reanalyze",
+             "revising": "revise", "completed": "pass" if passed else "warning"}
+    record_decision(state, "review", route[state["phase"]], unsupported=len(issues),
+                    omitted=len(state.get("review_revision_requests", [])), blocked=len(state.get("skipped_review_searches", [])),
+                    checked=checked, total=len(claims))
     render_science_report(state)
     return state

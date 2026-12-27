@@ -223,7 +223,25 @@ test('server quality summary is not duplicated', () => {
   const report = '<!-- research-quality-summary --> report'
   assert.equal(withQualityReviewNotice(report, { quality_score: null }), report)
 })
-const { resolveClaimEvidence, mergeScienceData, resolveLocalDocumentSource } = load('src/api/research-types.ts')
+const { resolveClaimEvidence, mergeScienceData, resolveLocalDocumentSource, claimReview } = load('src/api/research-types.ts')
+test('flags exact selected line and unsupported clause, preserving version scope', () => {
+  const claim = { claim_id: 'c:a', verification_status: 'insufficient', evidence_ids: ['e'],
+    evidence_links: [{ evidence_id: 'e' }], review_details: {
+      assertion_checks: [{ relation: 'supports' }, { relation: 'insufficient', text: 'universally best', reason: 'scope' }],
+      location_checks: [{ relation: 'insufficient', location_id: 'L1', evidence_id: 'e', excerpt: 'B=90', reason: 'wrong row' }]
+    } }
+  const { flags } = claimReview(claim)
+  assert.equal(flags.length, 2)
+  assert.equal(flags[0].text, 'universally best')
+  assert.equal(resolveClaimEvidence(flags[1].href, {claims: [claim], evidenceLedger: { e: { title: 'Paper' } }}).claim, claim)
+  assert.equal(claimReview({...claim, evidence_links: [{ evidence_id: 'different' }]}).flags[1].href, undefined)
+})
+test('pending revision supersedes saved verdict even when claim id was preserved', () => {
+  const current = { claim_id: 'c', verification_status: 'pending', reason: 'review in progress' }
+  const result = claimReview(current, { results: [{ claim_id: 'c', status: 'supported', reason: 'obsolete' }] })
+  assert.deepEqual(result, { status: 'pending', reason: 'review in progress', flags: [] })
+  assert.equal(claimReview({claim_id: 'legacy'}, {results: [{claim_id: 'legacy',status: 'supported'}]}).status, 'supported')
+})
 const data = { claims: [{ claim_id: 'claim:a', claim_text: 'result', evidence_ids: ['ev1'], evidence_links: [{ evidence_id: 'ev1', asset_id: 'table1', document_version: 1, quote: '91' }] }], evidenceLedger: { ev1: { title: 'Paper', document_version: 1 } } }
 
 test('report_draft claims synchronize with the same resumed message evidence snapshot', () => {

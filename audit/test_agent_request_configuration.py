@@ -50,7 +50,6 @@ class AgentRequestTests(unittest.IsolatedAsyncioTestCase):
         stack.enter_context(patch.object(graph_module, "get_config", return_value=self.config))
         stack.enter_context(patch.object(base_module, "OpenAI", side_effect=sdk_client))
         stack.enter_context(patch.object(graph_module, "get_checkpoint_service", return_value=None))
-        stack.enter_context(patch.object(graph_module, "LANGGRAPH_AVAILABLE", False))
         stack.enter_context(patch("service.deep_research_v2.agents.scout.MILVUS_AVAILABLE", False))
         self.graph = graph_module.DeepResearchGraph(llm_api_key="offline-fixture")
 
