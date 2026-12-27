@@ -1,13 +1,39 @@
 """Deterministic constraints shared by scientific analysis, review and revision."""
+import json
 import re
 
+from .evidence import stable_id
 from .science_retrieval import focus_query, query_key
+
+
+QUANTITATIVE_METRIC_PATTERN = (
+    r"(?<![A-Za-z0-9_])(?:F1|IoU|AUROC|AUC|AUPRC|RMSE|MAE|mAP)(?![A-Za-z0-9_])|"
+    r"精度|准确率|召回率|定量|量化|性能排名|性能比较|性能对比|实验结果对比|"
+    r"benchmark|accuracy|quantitative|performance\s+(?:compar|rank)|"
+    # ASCII token boundaries also accept metrics embedded in Chinese sentences.
+    r"(?<![A-Za-z0-9_])(?:recall|precision)\s*@\s*(?:\d+|k)(?![A-Za-z0-9_])|"
+    r"(?<![A-Za-z0-9_])(?:MRR|nDCG)(?:\s*@\s*(?:\d+|k))?(?![A-Za-z0-9_])|"
+    r"(?<![A-Za-z0-9_])(?:latency|latencies|p(?:50|75|90|95|99)(?:\.\d+)?)(?![A-Za-z0-9_])|"
+    r"延迟|时延|百分点|percentage\s+points?"
+)
 
 
 def positive_requirements(query):
     """Exclude explicit opt-outs without treating an unverified hypothesis as a request."""
     return re.sub(r"(?:无需|不必|不要|不用|不需要|不要求|不比较|不讨论|不考虑|"
                   r"\b(?:do not|don't|no need to|without)\s+)[^，。；;,\n!?！？]*", "\n", query, flags=re.I)
+
+
+def excluded_metric(query, text):
+    """A positive quote for one metric cannot authorize an opted-out metric."""
+    requested = positive_requirements(query)
+    if requested == query:
+        return False
+
+    def metrics(value):
+        return {query_key(m.group()) for m in re.finditer(QUANTITATIVE_METRIC_PATTERN, value, re.I)}
+
+    return bool((metrics(query) - metrics(requested)) & metrics(text))
 
 
 def has_conflict(claim):
@@ -20,6 +46,42 @@ def has_conflict(claim):
 def location_error(claim):
     return bool(claim.get("evidence_link_errors") or any(
         item.get("relation") != "supports" for item in claim.get("review_details", {}).get("location_checks", [])))
+
+
+def new_conflicts(state):
+    """Deduplicate each dispute independently of other claims in this review batch."""
+    ledger = state["evidence_ledger"]
+    requested = {a["claim_id"] for a in state.get("review_repair_actions", []) if a["action"] == "reanalyze"}
+    history = state.setdefault("repair_analysis_history", [])
+    previous = set(history)
+    batch, keys = [], {}
+    for claim in state["claims"]:
+        cid = claim["claim_id"]
+        if not (has_conflict(claim) or (cid in requested and not location_error(claim))):
+            continue
+        ids = claim.get("evidence_ids") or []
+        if not ids or any(eid not in ledger for eid in ids):
+            continue  # Broken references call for citation repair, not a factual dispute.
+        sources = [(eid, ledger[eid].get("content_hash")) for eid in ids]
+        batch.append((cid, claim["claim_text"], sources))
+        disputed = [check["text"] for check in claim.get("review_details", {}).get("assertion_checks", [])
+                    if check.get("relation") == "contradicts" and check.get("text")]
+        texts = sorted(" ".join(text.split()) for text in disputed or [claim["claim_text"]])
+        keys[cid] = stable_id("dispute_", json.dumps([cid, texts, sorted(sources)]))
+    # Old checkpoints hold one digest for the whole batch. Migrate an exact match.
+    legacy_match = stable_id("conflict_", json.dumps(batch, sort_keys=True)) in previous
+    fresh = [cid for cid, key in keys.items() if key not in previous]
+    history.extend(keys[cid] for cid in fresh)
+    return [] if legacy_match else sorted(fresh)
+
+
+def last_revision_unchanged(state):
+    """An intervening verification retry does not constitute a new revision."""
+    for step in reversed(state.get("decision_trace", [])):
+        if step.get("node") == "review" and step.get("outcome") == "retry":
+            continue
+        return step.get("node") == "revision" and step.get("outcome") == "unchanged"
+    return False
 
 
 def record_decision(state, node, outcome, **details):
@@ -46,31 +108,46 @@ def prior_queries(state):
     return used
 
 
+def prior_requirements(state):
+    # Complementary queries may share a quote in one batch, never across rounds.
+    return {query_key(item["user_requirement_quote"])
+            for name in ("analysis_search_history", "review_search_history")
+            for item in state.get(name, []) if item.get("user_requirement_quote")}
+
+
+def search_rejection(state, query, quote, *, key, used, searched):
+    """Apply the same neutrality and history checks before and after writing."""
+    if re.search(r"\d\s*(?:[%％]|个百分点|percent(?:age)?\b)|百分之\s*[零一二三四五六七八九十百\d]|"
+                 r"(?<![A-Za-z0-9_])(?:ev|claim|asset|quote|task|src|analysis_search)_[\w-]+|"
+                 rf"(?:{QUANTITATIVE_METRIC_PATTERN})\s*(?:[=＝:：]|为|达到)\s*\d", query, re.I):
+        return "result_or_internal_id_in_query"
+    if excluded_metric(state["query"], query):
+        return "excluded_metric"
+    if not key or key in used:
+        return "duplicate_query"
+    if quote and query_key(quote) in searched:
+        return "already_searched_requirement"
+    return None
+
+
 def review_candidates(state, tasks):
     """No reworded second attempt at an already searched user requirement."""
-    searched = {query_key(item["user_requirement_quote"])
-                for name in ("analysis_search_history", "review_search_history")
-                for item in state.get(name, []) if item.get("user_requirement_quote")}
+    searched = prior_requirements(state)
     used = prior_queries(state)
     accepted = []
     rejected = []
     for task in tasks:
         key = search_key(state, task["query"])
-        anchor = query_key(task["user_requirement_quote"])
-        if re.search(r"\d\s*[%％]|\b(?:ev|claim|asset)_[\w-]+", task["query"], re.I):
-            reason = "result_or_internal_id_in_query"
-        elif not key or key in used:
-            reason = "duplicate_query"
-        elif anchor and anchor in searched:
-            reason = "already_searched_requirement"
-        elif len(accepted) >= 3:
+        reason = search_rejection(state, task["query"], task["user_requirement_quote"],
+                                  key=key, used=used, searched=searched)
+        if not reason and len(accepted) >= 3:
             reason = "batch_limit"
-        else:
-            accepted.append({**task, "query_key": key, "authorized_by": "review",
-                             "iteration": state.get("iteration", 0)})
-            used.add(key)
+        if reason:
+            rejected.append({"claim_id": task.get("claim_id"), "reason": reason})
             continue
-        rejected.append({"claim_id": task.get("claim_id"), "reason": reason})
+        accepted.append({**task, "query_key": key, "authorized_by": "review",
+                         "iteration": state.get("iteration", 0)})
+        used.add(key)
     state["skipped_review_searches"] = rejected
     return accepted
 

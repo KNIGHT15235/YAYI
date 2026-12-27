@@ -223,7 +223,44 @@ test('server quality summary is not duplicated', () => {
   const report = '<!-- research-quality-summary --> report'
   assert.equal(withQualityReviewNotice(report, { quality_score: null }), report)
 })
-const { resolveClaimEvidence, mergeScienceData, resolveLocalDocumentSource, claimReview } = load('src/api/research-types.ts')
+const { resolveClaimEvidence, mergeScienceData, resolveLocalDocumentSource, claimReview, readScienceData, manualReviewProgress } = load('src/api/research-types.ts')
+test('manual review keeps edit and support counts independent without saving checkpoint baselines', () => {
+  const claims = [{ claim_id: 'b', verification_status: 'supported' }, { claim_id: 'a', verification_status: 'insufficient' }]
+  const targets = [
+    { claim_id: 'a', status: 'changed', verification_status: 'insufficient', baseline_text: 'private', baseline_hash: 'secret' },
+    { claim_id: 'b', status: 'unchanged', verification_status: 'supported', citations_changed: true },
+  ]
+  const before = readScienceData({ claims, outcome: 'completed_with_warnings', review_verdict: 'unconfirmed',
+    manual_review_request: { notes: 'private', targets, applied: false, revision_events: ['secret'] } })
+  assert.doesNotMatch(JSON.stringify(before), /private|secret|notes|baseline|revision_events/)
+  const progress = manualReviewProgress(before)
+  assert.equal(progress.changed, 1)
+  assert.equal(progress.supported, 1)
+  assert.equal(progress.targets[0].label, '正文已修改')
+  assert.equal(progress.targets[1].id, 'b')
+  assert.equal(progress.targets[1].label, '仅更新出处')
+  assert.equal(progress.verdict, '整稿审核待确认')
+  assert.equal(manualReviewProgress(mergeScienceData(before, { content: 'draft' })).changed, 1)
+  assert.equal(manualReviewProgress(readScienceData({ claims })), undefined)
+})
+test('manual revision events replace stale approval and distinguish a full report failure', () => {
+  const manual_review = { applied: true, targets: [{ claim_id: 'a', status: 'changed', verification_status: 'supported' }] }
+  const claims = [{ claim_id: 'a', verification_status: 'supported' }]
+  const passed = readScienceData({ claims, manual_review, outcome: 'passed', review_verdict: 'pass' })
+  assert.equal(manualReviewProgress(passed).verdict, '整稿审核通过')
+  const stale = mergeScienceData(passed, { claims: [...claims, { claim_id: 'b', verification_status: 'unverified' }] })
+  assert.equal(manualReviewProgress(stale).passed, false)
+  assert.equal(manualReviewProgress(mergeScienceData(passed, { evidence_assessment: { sufficient: false } })).passed, false)
+  const pending = mergeScienceData(passed, { claims: [{ claim_id: 'a', verification_status: 'pending' }] })
+  assert.equal(manualReviewProgress(pending).supported, 0)
+  assert.equal(manualReviewProgress(pending).passed, false)
+  const failed = mergeScienceData(pending, { claims, manual_review, outcome: 'completed_with_warnings', review_verdict: 'needs_revision' })
+  assert.equal(manualReviewProgress(failed).supported, 1)
+  assert.equal(manualReviewProgress(failed).verdict, '整稿仍需修订')
+  const missing = manualReviewProgress(mergeScienceData(passed, { claims: [] }))
+  assert.equal(missing.targets[0].missing, true)
+  assert.equal(missing.passed, false)
+})
 test('flags exact selected line and unsupported clause, preserving version scope', () => {
   const claim = { claim_id: 'c:a', verification_status: 'insufficient', evidence_ids: ['e'],
     evidence_links: [{ evidence_id: 'e' }], review_details: {

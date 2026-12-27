@@ -128,12 +128,15 @@ class ResearchState(TypedDict):
     retrieval_evidence_links: Dict[str, Any] # Acquired evidence -> retrieval task provenance
     section_evidence_packets: Dict[str, Any] # Analysis-approved chapter evidence packets
     analysis_search_history: List[Dict[str, Any]]
+    skipped_analysis_searches: List[Dict[str, str]]
     analysis_decision: str                  # pending/pass/retrieve/degraded/stop
     analysis_semantic_status: str           # not_needed/confirmed/unconfirmed
     analysis_continuation: str              # writing/revising after analysis succeeds
     active_retrieval_tasks: List[Dict[str, Any]]
     review_candidate_gaps: Dict[str, Any]
     review_repair_actions: List[Dict[str, Any]]
+    review_revision_requests: List[str]
+    review_addition_targets: List[Dict[str, str]]  # Confirmed coverage gaps bound to existing draft sections
     repair_analysis_history: List[str]
     reanalysis_claim_ids: List[str]         # 冲突复核待分析的声明
     decision_trace: List[Dict[str, Any]]   # 各阶段的决策、原因和迭代轮次

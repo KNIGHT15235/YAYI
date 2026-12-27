@@ -111,8 +111,57 @@ export interface ScienceResearchData {
   evidenceLedger?: Record<string, Paper>
   claims?: Claim[]
   claimVerification?: ClaimVerification
+  manualReview?: { applied: boolean; targets: ManualTarget[] }
   evidenceAssessment?: { sufficient?: boolean; missing_questions?: string[]; required_evidence?: unknown; [key: string]: unknown }
   hypotheses?: { id?: string; hypothesis?: string; statement?: string; status?: string; reason?: string; [key: string]: unknown }[]
+}
+
+interface ManualTarget {
+  claim_id: string
+  status: string
+  verification_status?: string
+  citations_changed: boolean
+}
+
+/** Checkpoints include private notes, original text and audit history. Never copy those into chat messages. */
+function readManualReview(raw?: Record<string, unknown>): ScienceResearchData['manualReview'] {
+  if (!Array.isArray(raw?.targets)) return undefined
+  const targets = raw.targets.flatMap(row => {
+    if (typeof row?.claim_id !== 'string' || !row.claim_id) return []
+    return [{
+      claim_id: row.claim_id,
+      status: typeof row.status === 'string' ? row.status : 'baseline_unconfirmed',
+      verification_status: typeof row.verification_status === 'string' ? row.verification_status : undefined,
+      citations_changed: row.citations_changed === true,
+    }]
+  })
+  return targets.length ? { applied: raw.applied === true, targets } : undefined
+}
+
+/** Text edits, support for the selected claims and the report verdict are independent. */
+export function manualReviewProgress(data?: ScienceResearchData | null) {
+  if (!data?.manualReview?.targets?.length) return undefined
+  const claims = new Map(data.claims?.map(claim => [claim.claim_id, claim]))
+  const edits: Record<string, string> = {
+    changed: '正文已修改', unchanged: '正文未变', empty: '正文为空', ambiguous: '目标不明确', missing: '目标段落缺失',
+  }
+  const targets = data.manualReview.targets.map((target, index) => {
+    const claim = claims.get(target.claim_id)
+    const status = claim?.verification_status || data.claimVerification?.results?.find(row => row.claim_id === target.claim_id)?.status
+      || target.verification_status || 'pending'
+    const label = target.status === 'unchanged' && target.citations_changed
+      ? '仅更新出处' : edits[target.status] || '正文改动待确认'
+    return { id: target.claim_id, number: index + 1, label, status, changed: !!claim && target.status === 'changed',
+      supported: !!claim && status === 'supported' && !['ambiguous', 'missing'].includes(target.status), missing: !claim }
+  })
+  const changed = targets.filter(t => t.changed).length
+  const supported = targets.filter(t => t.supported).length
+  const passed = data.reviewVerdict === 'pass' && data.outcome === 'passed' && data.manualReview.applied
+    && changed === targets.length && supported === targets.length
+    && data.evidenceAssessment?.sufficient !== false && !data.evidenceAssessment?.missing_questions?.length
+    && !!data.claims?.every(claim => claimReview(claim, data.claimVerification).status === 'supported')
+  const verdict = passed ? '整稿审核通过' : data.reviewVerdict === 'needs_revision' ? '整稿仍需修订' : '整稿审核待确认'
+  return { targets, changed, supported, passed, verdict }
 }
 
 /** Metadata is optional, so saved research from earlier versions remains readable. */
@@ -125,6 +174,7 @@ export function readScienceData(data: Record<string, any> = {}): ScienceResearch
     evidenceLedger: data.evidence_ledger,
     claims: data.claims,
     claimVerification: data.claim_verification,
+    manualReview: readManualReview(data.manual_review ?? data.manual_review_request),
     evidenceAssessment: data.evidence_assessment,
     hypotheses: data.hypotheses,
   }

@@ -1795,7 +1795,7 @@ export default function Index() {
     researchDetailsRef.current.forEach((detail, stepId) => {
       console.log(`[前端] 聚合步骤 ${stepId}: searchResults=${detail.searchResults?.length || 0}, charts=${detail.charts?.length || 0}, hasGraph=${!!detail.knowledgeGraph}, hasReport=${!!detail.streamingReport}, sections=${detail.sections?.length || 0}`)
 
-      for (const field of ['papers', 'evidenceLedger', 'claims', 'claimVerification', 'evidenceAssessment', 'hypotheses', 'outcome', 'reviewVerdict', 'stopReason'] as const) {
+      for (const field of ['papers', 'evidenceLedger', 'claims', 'claimVerification', 'manualReview', 'evidenceAssessment', 'hypotheses', 'outcome', 'reviewVerdict', 'stopReason'] as const) {
         if (detail[field] !== undefined) scienceData = { ...scienceData, [field]: detail[field] }
       }
       // 收集搜索结果

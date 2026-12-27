@@ -13,6 +13,7 @@ from config.research_profiles import get_research_profile
 from .state import ResearchState, ResearchPhase, checkpoint_matches_session, create_initial_state
 from .agents import ChiefArchitect, DeepScout, CodeWizard, CriticMaster, LeadWriter, DataAnalyst
 from .evidence import ensure_science_state, scientific
+from .manual_review import manual_review_summary
 
 
 def is_research_cancelled(session_id: str) -> bool:
@@ -723,6 +724,7 @@ class DeepResearchGraph:
                 "evidence_ledger": state.get("evidence_ledger", {}),
                 "claims": state.get("claims", []),
                 "claim_verification": state.get("claim_verification", {}),
+                "manual_review": manual_review_summary(state),
                 "evidence_assessment": state.get("evidence_assessment", {}),
                 "hypotheses": state.get("hypotheses", []),
                 "corpus_statistics": state.get("corpus_statistics", {}),

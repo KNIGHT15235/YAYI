@@ -5,6 +5,7 @@ claim that the resulting text is true or that the complete report passed review.
 The ordinary Reviewer remains responsible for those decisions.
 """
 from hashlib import sha256
+import json
 import re
 
 
@@ -22,8 +23,18 @@ def text_hash(value):
 
 
 def _comparison_hash(value):
-    # Formatting-only edits do not implement a requested change to the body.
+    # Preserve the v2 digest format for checkpoints already holding baselines.
     return text_hash(re.sub(r"\s+", " ", _text(value)).strip())
+
+
+def body_key(value):
+    """Inserting or removing whitespace alone does not implement a requested edit."""
+    return re.sub(r"\s+", "", _text(value))
+
+
+def _citation_hash(claim):
+    return text_hash(json.dumps([claim.get("evidence_ids") or [], claim.get("evidence_links") or []],
+                                ensure_ascii=False, sort_keys=True))
 
 
 def _claim_index(claims):
@@ -106,6 +117,7 @@ def initialize_manual_review(state, manual, *, new_request=False):
         valid = bool(claim and cid not in duplicates and body and body.strip())
         targets.append({"claim_id": cid, "baseline_text": body if valid else None,
                         "baseline_hash": text_hash(body) if valid else None,
+                        "baseline_citation_hash": _citation_hash(claim) if valid else None,
                         "baseline_comparison_hash": _comparison_hash(body) if valid else None})
 
     hypothesis_ids, duplicate_hypotheses, invalid_hypotheses = _hypothesis_index(
@@ -155,6 +167,9 @@ def _refresh(state, manual):
         target["current_hash"] = text_hash(current) if claim else None
         target["current_comparison_hash"] = _comparison_hash(current) if claim else None
         target["verification_status"] = claim.get("verification_status", "pending") if claim else "missing"
+        original_citations = target.get("baseline_citation_hash")
+        target["citations_changed"] = (_citation_hash(claim) != original_citations
+                                       if original_citations and claim and cid not in duplicates else None)
         verification.append(target["verification_status"])
         if not baseline_valid:
             status = "baseline_unconfirmed"
@@ -163,7 +178,7 @@ def _refresh(state, manual):
             missing.append(cid)
         elif not current.strip():
             status = "empty"
-        elif target["current_comparison_hash"] == target["baseline_comparison_hash"]:
+        elif body_key(current) == body_key(baseline):
             status = "unchanged"
         else:
             status = "changed"
@@ -215,6 +230,19 @@ def _refresh(state, manual):
     else:
         manual["verification_status"] = "unconfirmed"
     return manual
+
+
+def manual_review_summary(state):
+    """Send only progress and current verdicts, never notes, baseline text or hashes."""
+    manual = state.get("manual_review_request") or {}
+    if not manual.get("notes"):
+        return None
+    summary = {key: manual.get(key) for key in (
+        "applied", "text_applied", "application_status", "verification_status",
+        "changed_claim_ids", "unchanged_requested_claim_ids")}
+    summary["targets"] = [{key: target.get(key) for key in ("claim_id", "status", "verification_status", "citations_changed")}
+                          for target in manual.get("targets", []) if isinstance(target, dict)]
+    return summary
 
 
 def update_manual_progress(state, manual, revised_ids=()):

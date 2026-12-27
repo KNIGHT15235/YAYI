@@ -16,7 +16,7 @@ from service.deep_research_v2.evidence import (
     evidence_quote_candidates,
 )
 from service.deep_research_v2.science_roles import evidence_input, revise_science
-from service.deep_research_v2.manual_review import initialize_manual_review
+from service.deep_research_v2.manual_review import initialize_manual_review, update_manual_progress
 
 
 def local_row(chunk="chunk1", **changes):
@@ -490,13 +490,102 @@ class QuoteRepairTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReportOutcomeTests(unittest.TestCase):
+    def manual_state(self):
+        state = {"query": "Review", "science_sections": [{"id": "s", "title": "结果"}],
+                 "research_outcome": "passed", "review_verdict": "pass"}
+        source = register_evidence(state, local_row(), local=True)
+        claims = [normalize_paragraph(state, text, [source["evidence_id"]], "s", i)
+                  for i, text in enumerate(["Private baseline", "第二段", "第三段"])]
+        for claim in claims:
+            claim.update(verification_status="supported", reason="原文支持")
+        state["claims"] = claims
+        manual = {"notes": "Private instructions", "claim_ids": [c["claim_id"] for c in claims[:2]]}
+        state["manual_review_request"] = initialize_manual_review(state, manual, new_request=True)
+        return state
+
+    def test_manual_text_and_verification_are_reported_separately_without_leaking_baselines(self):
+        state = self.manual_state()
+        first, second, _ = state["claims"]
+        first["claim_text"] = "第一段文字已收窄"
+        second["evidence_links"][0]["quote"] = "Method A"
+        update_manual_progress(state, state["manual_review_request"])
+        frozen = copy.deepcopy(state["manual_review_request"])
+        report = render_science_report(state)
+        self.assertIn("未获全部审核通过", report)
+        self.assertIn("正文已修改 1/2 段，当前核验通过 2/2 段", report)
+        first_text, rest = report.split("第二段")
+        self.assertIn("目标 1**　正文已修改，核验通过", first_text)
+        self.assertIn("目标 2**　正文未变，仅更新出处，核验通过", rest.split("第三段")[0])
+        self.assertIn("#claim-evidence:" + second["claim_id"], rest)
+        self.assertNotIn("目标 3", report)
+        self.assertNotIn("Private", report)
+        self.assertEqual(frozen, state["manual_review_request"])
+
+        # Older checkpoints need not have a citation comparison, and a new
+        # check takes precedence over the previous target verification status.
+        state["manual_review_request"]["targets"][1].pop("citations_changed")
+        second["verification_status"] = "pending"
+        report = render_science_report(state)
+        self.assertIn("目标 2**　正文未变，待核验", report)
+        self.assertNotIn("仅更新出处", report)
+
+        second.update(claim_text="第二段文字已收窄", verification_status="insufficient", reason="尚缺原文")
+        update_manual_progress(state, state["manual_review_request"])
+        report = render_science_report(state)
+        self.assertIn("正文已修改 2/2 段，当前核验通过 1/2 段", report)
+        self.assertIn("目标 2**　正文已修改，证据不足", report)
+        self.assertIn("尚缺原文", report)
+        second.update(verification_status="supported")
+        update_manual_progress(state, state["manual_review_request"])
+        self.assertIn("整稿审核通过", render_science_report(state))
+
+    def test_missing_target_and_unrecoverable_legacy_baseline_prevent_false_pass(self):
+        state = self.manual_state()
+        state["claims"].pop(1)
+        update_manual_progress(state, state["manual_review_request"])
+        report = render_science_report(state)
+        self.assertIn("目标 2 对应的段落已缺失", report)
+        self.assertIn("未获全部审核通过", report)
+        state["manual_review_request"] = {"claim_ids": [state["claims"][0]["claim_id"]],
+                                          "notes": "Private instructions", "applied": True}
+        report = render_science_report(state)
+        self.assertIn("未找到可核对的修订前原稿", report)
+        self.assertIn("未获全部审核通过", report)
+        self.assertNotIn("Private instructions", report)
+
+    def test_only_current_gaps_are_marked_in_the_requested_section_and_summary(self):
+        state = {"query": "Review", "science_sections": [{"id": "s", "title": "结果"}, {"id": "t", "title": "讨论"}],
+                 "claims": [{"claim_id": "c", "section_id": "s", "claim_text": "结论", "verification_status": "supported"}],
+                 "research_outcome": "passed", "review_verdict": "pass",
+                 "task_coverage_review": {"status": "confirmed", "gaps": ["尚缺基线"]},
+                 "evidence_assessment": {"missing_questions": ["尚缺基线", "未取得全文"]},
+                 "review_addition_targets": [{"section_id": "s", "reason": "上轮问题"},
+                                             {"section_id": "t", "reason": "尚缺基线"}]}
+        report = render_science_report(state)
+        summary, body = report.split("## 结果")
+        self.assertIn("未获全部审核通过", summary)
+        self.assertEqual(summary.count("尚缺基线"), 1)
+        self.assertIn("未取得全文", summary)
+        self.assertNotIn("本节待补充", body.split("## 讨论")[0])
+        self.assertIn("本节待补充**　尚缺基线", body.split("## 讨论")[1])
+        self.assertNotIn("上轮问题", report)
+        state.update(task_coverage_review={"status": "unconfirmed", "reason": "TimeoutError"},
+                     evidence_assessment={}, stop_reason="review_unavailable")
+        report = render_science_report(state)
+        self.assertIn("任务覆盖待确认。审核请求超时", report)
+        self.assertIn("重试后仍未完成审核", report)
+        self.assertNotIn("尚缺基线", report)
+        self.assertNotIn("整稿审核通过", report)
+
     def test_local_report_counts_sources_and_marks_failed_claims_in_body(self):
         state = {"query": "Local review", "science_sections": [{"id": "s", "title": "Findings"}],
                  "research_outcome": "completed_with_warnings", "review_verdict": "needs_revision",
                  "stop_reason": "review_budget_exhausted", "quality_review_status": "confirmed"}
         evidence = register_evidence(state, local_row(), local=True)
         claim = normalize_paragraph(state, "Unproven assertion", [evidence["evidence_id"]], "s", 0)
-        claim.update(verification_status="contradicted", reason="Original evidence contradicts assertion")
+        claim.update(verification_status="contradicted", reason="Original evidence contradicts assertion",
+                     review_details={"evidence_checks": [
+                         {"evidence_id": evidence["evidence_id"], "relation": "contradicts"}]})
         state["claims"] = [claim]
         report = render_science_report(state)
         self.assertIn("1 篇文献", report)
@@ -505,6 +594,7 @@ class ReportOutcomeTests(unittest.TestCase):
         self.assertIn("与证据冲突", report)
         self.assertIn("review_budget_exhausted", report)
         self.assertIn("Original evidence contradicts assertion", report)
+        self.assertIn("请核对参考文献 [1] 的支持依据", report)
 
     def test_passed_outcome_cannot_hide_unsupported_claim(self):
         state = {"query": "Review", "research_outcome": "passed", "review_verdict": "pass",
