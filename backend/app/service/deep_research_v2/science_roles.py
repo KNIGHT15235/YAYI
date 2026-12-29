@@ -11,8 +11,15 @@ from collections import Counter
 
 from .evidence import (ensure_science_state, register_evidence, stable_id,
                        normalize_paragraph, references_from_ledger, render_claim,
-                       render_science_report, validate_citations, research_sources, evidence_quote_candidates)
-from .review_quality import build_review_materials, validate_review_response, REVIEW_CONTRACT_VERSION
+                       render_science_report, validate_citations, research_sources, evidence_quote_candidates,
+                       comparison_rows, presented_links, normalize_evidence_links)
+from .review_quality import build_review_materials
+from .claim_reviewer import retry_fingerprint, review_claims
+from .writing_brief import fallback_sections, section_guidance, writing_brief
+from .literature_sources import publication_years
+from .source_selection import (diversify, readable_ids, representative_limit, select_representatives,
+                               source_count)
+from .citation_repair import confirm_revisions, log_revisions, prepare_repairs, snapshot
 from .manual_review import initialize_manual_review, manual_review_summary, update_manual_progress
 from .science_revision import addition_sections, apply_revision
 from .repair_policy import (QUANTITATIVE_METRIC_PATTERN, excluded_metric, search_rejection, prior_requirements,
@@ -51,7 +58,7 @@ async def json_call(agent, prompt, *, max_tokens=None, temperature=None, retries
     raise ValueError(f"科研结构化输出失败: {type(last).__name__}") from last
 
 
-def evidence_input(state, ids=None, limit=1800, max_content_chars=120000):
+def evidence_input(state, ids=None, limit=1800, max_content_chars=120000, *, priority_quotes=None):
     """Bound prompt text/assets without silently losing source identities.
 
     This is a character budget, not an assertion about provider token counting.
@@ -74,7 +81,10 @@ def evidence_input(state, ids=None, limit=1800, max_content_chars=120000):
                 omitted += 1
         quote_candidates = []
         visible_assets = {asset.get("asset_id") for asset in assets}
-        for candidate in evidence_quote_candidates(e):
+        candidates = evidence_quote_candidates(e)
+        if priority_quotes:
+            candidates.sort(key=lambda item: item["quote_id"] not in priority_quotes)
+        for candidate in candidates:
             # IDs are generated from stable full ledger text, then filtered by
             # this prompt's acquired-content budget, never regenerated from a cut.
             if candidate.get("asset_id"):
@@ -95,6 +105,7 @@ def evidence_input(state, ids=None, limit=1800, max_content_chars=120000):
              "knowledge_base_id": e.get("knowledge_base_id"),
              "hydration": e.get("asset_hydration"),
              "document_id": e.get("document_id"), "document_version": e.get("document_version"),
+             "chunk_id": e.get("chunk_id"),
              "verified_metadata": e.get("verified", False)})
     return result
 
@@ -112,7 +123,7 @@ def explicit_requirement(query, quote):
 
 def research_scope(query):
     """Only explicit user wording defines required scope, never generated hypotheses."""
-    years = [int(y) for y in re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", query)]
+    years = publication_years(query)
     quantitative = bool(re.search(QUANTITATIVE_METRIC_PATTERN, positive_requirements(query), re.I))
     return {"user_query": query, "year_range": [min(years), max(years)] if len(years) >= 2 else None,
             "requires_quantitative_comparison": quantitative,
@@ -123,7 +134,7 @@ def outside_requested_years(text, scope):
     bounds = scope.get("year_range")
     if not bounds:
         return False
-    years = [int(y) for y in re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text)]
+    years = publication_years(text)
     if any(y < bounds[0] or y > bounds[1] for y in years):
         return True
     return bool(re.search(rf"{bounds[0]}\s*年?\s*(?:以?前|之前|以前)", text)
@@ -185,18 +196,21 @@ def review_context(state):
     return {"task_scope": research_scope(state["query"]),
             "corpus": {"paper_count": len(papers),
                        "year_distribution": dict(sorted(Counter(str(p.get("year")) for p in papers if p.get("year")).items())),
-                       "content_bearing_sources": sum(e.get("evidence_level") != "metadata" and len(e.get("content", "")) >= 80
-                                                      for e in state.get("evidence_ledger", {}).values())},
+                       "content_bearing_sources": source_count(papers, readable_ids(state.get("evidence_ledger", {})))},
             "limitations": state.get("evidence_assessment", {}).get("limitations", [])}
 
 
 async def plan_science(agent, state):
     ensure_science_state(state)
     emit_step(agent, state, "planning", "规划科研问题与文献范围")
+    brief = writing_brief(state["query"])
+    state["writing_brief"] = brief
+    count = brief.get("chapters", 6)
     prompt = """为以下科研问题制定待验证的文献综述计划。不能给出尚未检索的结论。
 输出 JSON：{"sections":[{"title":"...","description":"本节待验证的具体问题","expected_output":"检索和审核后预期交付的内容类型，不是当前答案","search_queries":["中/英文文献检索式"]}],
 "research_questions":["..."],"hypotheses":[{"content":"可检验的研究假设，非已证实结论"}],"key_entities":["主题术语"]}。
-sections 共6项，至少覆盖范围与术语、方法分类、方法与证据比较、数据/评价设置、局限与研究空白、结论与建议。
+sections 共""" + str(count) + """项。优先按用户指定标题顺序组织，必要时合并主题，不额外添加章节。
+按任务覆盖研究范围、方法、实验证据、评价条件、局限和建议。
 所有章节（包括结论与建议）均只提出待验证的问题和预期交付；最后一节描述将在检索与审核后如何综合证据，不现在生成综合结论。
 不要预设某方法优于另一方法，也不要预设“尚无研究”“所有研究均不可比”等否定性结论；是否可比、是否存在证据均须留待检索和核验。
 本计划只具有 planning_only / unverified 的任务地位，不是文献证据。不要设置市场规模、企业竞争、投资建议等无关章节。
@@ -207,18 +221,18 @@ sections 共6项，至少覆盖范围与术语、方法分类、方法与证据�
     try:
         result = await json_call(agent, prompt)
         sections = result.get("sections") or []
-        if not 4 <= len(sections) <= 8 or any(not isinstance(s, dict) or not s.get("title") for s in sections):
+        valid_count = len(sections) == count if "chapters" in brief else 4 <= len(sections) <= 8
+        if (not valid_count or not isinstance(sections, list) or any(not isinstance(s, dict)
+                or not isinstance(s.get("title"), str) or not s["title"].strip() for s in sections)):
             raise ValueError("无效研究大纲")
+        if brief.get("headings") and [s["title"].strip() for s in sections] != brief["headings"]:
+            raise ValueError("规划偏离用户指定的章节标题")
     except Exception as exc:
-        agent.add_message(state, "warning", {"content": "规划模型暂不可用，使用科研综述结构继续检索。"})
+        agent.add_message(state, "warning", {"content": "未取得符合用户要求的大纲，改用指定章节或默认综述结构。"})
         result = {"research_questions": [state["query"]], "hypotheses": [], "key_entities": []}
-        sections = [{"title": title, "description": desc, "search_queries": [state["query"]]} for title, desc in [
-            ("研究问题与方法分类", "研究对象、适用范围和技术脉络分别是什么？"),
-            ("代表性方法与技术机制", "检索到的文献明确描述了哪些主要技术机制？"),
-            ("数据集、评价指标与实验口径", "实验设置是否一致，哪些结果可比，哪些仍需核验？"),
-            ("跨方法比较与证据综合", "摘要或正文能支持哪些有条件的方法比较？"),
-            ("局限、争议与研究空白", "本次证据能支持哪些局限判断，哪些问题仍未知？"),
-            ("结论与后续研究建议", "经检索和审核后能形成哪些有依据的结论与建议？")]]
+        sections = fallback_sections(brief)
+        for section in sections:
+            section["search_queries"] = [state["query"] + " " + section["title"] if brief.get("chapters") else state["query"]]
     scope = research_scope(state["query"])
     scoped_hypotheses = []
     for h in result.get("hypotheses") or []:
@@ -309,7 +323,8 @@ async def scout_science(agent, state):
                        "content": e["content"] or e["title"], "source_url": e["url"], "source_name": e["title"],
                        "source_type": "paper", "credibility_score": None, "year": e.get("year"),
                        "evidence_level": e["evidence_level"], "locator": e["locator"],
-                       "related_sections": [s["id"] for s in state["outline"]]} for e in ledger.values()]
+                       "related_sections": state.get("retrieval_evidence_links", {}).get(
+                           e["evidence_id"], {}).get("section_ids", [])} for e in ledger.values()]
     state["raw_sources"] = list(ledger.values())
     state["references"] = references_from_ledger(state)
     state["pending_search_queries"] = []
@@ -333,19 +348,21 @@ def assess_evidence(state):
     papers = research_sources(state)
     profile = state.get("research_profile", {})
     web = state.get("search_web", True)
-    required = int(profile.get("min_papers", 60)) if web else 1
+    # A requested upper bound applies to the manuscript, not a minimum quota.
+    required = int(profile.get("min_papers", 60)) if web and not representative_limit(state) else 1
     ledger = state.get("evidence_ledger", {})
     records = papers
-    substantive = [p for p in ledger.values() if p.get("evidence_level") != "metadata" and len(p.get("content", "")) >= 80]
+    substantive = readable_ids(ledger)
     missing = []
     if len(records) < required:
         missing.append(f"已核对且去重的文献 {len(records)} 篇，低于目标 {required} 篇")
     if not substantive:
         missing.append("没有足够摘要或正文支撑方法与结论分析")
     # Metadata alone supports existence/year, never performance or method claims.
-    covered = [p["evidence_id"] for p in substantive]
+    covered = [eid for eid in ledger if eid in substantive]
     assessment = {"sufficient": not missing, "missing_questions": missing,
-                  "required_evidence": {"min_sources": required, "content_bearing_sources": len(substantive)},
+                  "required_evidence": {"min_sources": required, "content_bearing_sources": source_count(papers, substantive),
+                                        "content_fragments": len(substantive)},
                   "suggested_queries": [state["query"]] if missing else [],
                   "available_sources": len(records), "content_evidence_ids": covered,
                   "scope": "来源数量与可读摘要/正文覆盖；不代表所有结论已获支持", "limitations": []}
@@ -364,7 +381,10 @@ def corpus_analysis(state):
     method_nodes = set()
     year_nodes = set()
     for paper in papers:
-        haystack = (paper["title"] + " " + paper.get("content", "")).casefold()
+        # A document can match different methods in separate retrieved chunks.
+        chunks = [state["evidence_ledger"][eid].get("content", "") for eid in paper.get("evidence_ids", [])
+                  if eid in state.get("evidence_ledger", {})]
+        haystack = " ".join([paper["title"], *(chunks or [paper.get("content", "")])]).casefold()
         paper_tags = []
         for label, terms in profile.get("method_terms", {}).items():
             if any(re.search(r"(?<![a-z])" + re.escape(term.casefold()) + r"(?![a-z])", haystack) for term in terms):
@@ -379,7 +399,7 @@ def corpus_analysis(state):
             if method_id not in method_nodes:
                 method_nodes.add(method_id)
                 nodes.append({"id": method_id, "name": tag, "type": "method", "size": 32})
-            edges.append({"source": paper["source_id"], "target": method_id, "relation": "标题/摘要提及", "evidence_id": paper["evidence_id"]})
+            edges.append({"source": paper["source_id"], "target": method_id, "relation": "文献材料提及", "evidence_id": paper["evidence_id"]})
         if paper.get("year"):
             year_id = "year_" + str(paper["year"])
             if year_id not in year_nodes:
@@ -388,7 +408,7 @@ def corpus_analysis(state):
             edges.append({"source": paper["source_id"], "target": year_id, "relation": "发表年份"})
     state["corpus_statistics"] = {"paper_count": len(papers), "year_distribution": dict(sorted(years.items())),
                                   "method_mentions": dict(methods.most_common()), "paper_tags": tags,
-                                  "method_assignment": "标题/摘要显式关键词匹配，多标签；不推断主要方法"}
+                                  "method_assignment": "标题和已取得片段显式关键词匹配，多标签；不推断主要方法"}
     state["knowledge_graph"] = {"nodes": nodes, "edges": edges,
                                 "stats": {"entitiesCount": len(nodes), "relationsCount": len(edges)}}
     state["data_points"] = [
@@ -412,8 +432,10 @@ async def verify_science_hypotheses(agent, state):
     state["insights"] = []
     state["research_insights"] = []
     state["analysis_section_matches"] = {}
+    state["comparison_rows"] = []
     state["analysis_semantic_status"] = "not_needed"
     if assessment["content_evidence_ids"]:
+        analysis_materials = evidence_input(state, limit=900)
         prompt = """检查科研假设与研究问题的证据覆盖。基于提供的摘要/正文，不推断未提供的全文细节。
 章节大纲、检索任务和候选假设均是 planning_only / unverified 的待验证计划，不是事实证据；即使旧计划包含肯定或否定断言，也必须独立依据原文核验，不能继承其结论。
 “本次未检到”只描述本次语料边界，不等于“整个领域不存在”；没有直接证据时保留未知，不能把检索遗漏或摘要缺失当作领域级否定证据。
@@ -425,12 +447,15 @@ kind 仅为 topic_coverage（缺少明确要求的主题材料）或 required_co
 一般方法综述已经有相关摘要时，未有统一实验口径不构成核心缺口。不要通过生成更强假设改变用户任务。
 输出JSON：{"hypotheses":[{"id":"hyp_1","status":"...","evidence_ids":["ev_..."],"reason":"依据"}],
 "insights":[{"text":"有证据支持的方法比较洞见","evidence_ids":["ev_..."]}],
+"comparisons":[{"evidence_id":"片段ID","method":"quote_id","setting":"quote_id","result":"quote_id","limitation":"quote_id"}],
 "critical_gaps":[{"kind":"topic_coverage|required_comparison","description":"核心缺口诊断，可解释证据不足","user_requirement_quote":"用户原文中的明确要求","search_queries":["用于补检的简短独立中/英文关键词或论文题名"]}],
 "limitations":["可在综述中诚实交代的内容边界，不阻止任务完成"],
 "section_evidence":[{"section_id":"现有章节id","evidence_ids":["直接相关来源ID"],"coverage":"sufficient|partial|missing","reason":"说明可回答的问题与缺口"}]}。
 必须给每章选择直接相关的证据，中文问题可以对应英文摘要；不能机械平均分配来源。
+comparisons 选最多12条有代表性的原文，填写本条 evidence_id 的 quote_candidates 中实际存在的 quote_id。
+分别对应方法、实验设置、结果和局限。缺失字段省略，不能用标题猜数据、补造摘录或混合不同实验。
 search_queries 与 description 分开：只给与缺口直接相关、适合公开文献搜索的短查询，不复制诊断段落，不包含内部 evidence_id/ev_ 标记或任务ID。
-用户问题：""" + state["query"] + "\n章节：" + json.dumps(state.get("outline", []), ensure_ascii=False) + "\n假设：" + json.dumps(state.get("hypotheses", []), ensure_ascii=False) + "\n证据：" + json.dumps(evidence_input(state, limit=900), ensure_ascii=False)
+用户问题：""" + state["query"] + "\n章节：" + json.dumps(state.get("outline", []), ensure_ascii=False) + "\n假设：" + json.dumps(state.get("hypotheses", []), ensure_ascii=False) + "\n证据：" + json.dumps(analysis_materials, ensure_ascii=False)
         if conflicts:
             # Reserve context for the actual disputed sources. The corpus-wide
             # summary can truncate long papers before the relevant passage.
@@ -452,6 +477,7 @@ search_queries 与 description 分开：只给与缺口直接相关、适合公�
             if not isinstance(reflection.get("critical_gaps"), list) or not isinstance(reflection.get("limitations", []), list):
                 raise ValueError("分析未返回有效的证据覆盖决策")
             state["analysis_semantic_status"] = "confirmed"
+            state["comparison_rows"] = comparison_rows(analysis_materials, reflection.get("comparisons"))[:12]
             section_ids = {s["id"] for s in state.get("outline", [])}
             for row in reflection.get("section_evidence", []):
                 if isinstance(row, dict) and row.get("section_id") in section_ids:
@@ -502,15 +528,21 @@ def build_section_evidence_packets(state):
     Fallback corpus context is explicitly unassessed, never fabricated section
     coverage. No evidence is assigned by array position or round-robin.
     """
-    readable = {eid: e for eid, e in state["evidence_ledger"].items()
-                if e.get("evidence_level") != "metadata" and len(e.get("content", "")) >= 80}
+    ledger = state["evidence_ledger"]
+    valid = readable_ids(ledger)
+    readable = {eid: e for eid, e in ledger.items() if eid in valid}
     packets = {}
     links = state.get("retrieval_evidence_links", {})
     for section in state.get("outline", []):
         sid = section["id"]
         semantic = state.get("analysis_section_matches", {}).get(sid, {})
-        selected = [eid for eid in semantic.get("evidence_ids", []) if eid in readable]
+        requested = semantic.get("evidence_ids")
+        requested = requested if isinstance(requested, list) else []
+        selected = [eid for eid in requested if isinstance(eid, str) and eid in readable]
         coverage = semantic.get("coverage") if selected else None
+        if coverage not in ("sufficient", "partial", "missing") or len(selected) != len(requested):
+            coverage = "partial"
+        basis = "analysis"
         reason = semantic.get("reason", "")
         if not selected:
             terms = section_terms(" ".join([section.get("title", ""), section.get("description", ""),
@@ -520,13 +552,20 @@ def build_section_evidence_packets(state):
                 text = (evidence.get("title", "") + " " + evidence.get("content", "")).casefold()
                 scores[eid] = 10 * (sid in links.get(eid, {}).get("section_ids", [])) + sum(t in text for t in terms)
             threshold = min(2, max(1, len(terms)))
-            selected = sorted((eid for eid in readable if scores[eid] >= threshold), key=lambda eid: (-scores[eid], eid))[:18]
+            selected = diversify(sorted((eid for eid in readable if scores[eid] >= threshold),
+                                        key=lambda eid: (-scores[eid], eid)), ledger, 18)
+            basis = "retrieval" if selected else "shared"
             coverage = "partial" if selected else "unassessed"
             reason = "按检索任务关联及中英文词项筛选；仍需逐条审核" if selected else "未取得可靠章节映射，仅提供待核验的共享语料上下文"
             if not selected:
-                selected = sorted(readable, key=lambda eid: (-len(readable[eid].get("content", "")), eid))[:18]
+                selected = diversify(sorted(readable, key=lambda eid: (-len(readable[eid].get("content", "")), eid)), ledger, 18)
+            if semantic.get("coverage") == "missing":
+                coverage = "missing"
+                reason = semantic.get("reason") or "分析未找到直接证据，以下材料仅作背景。"
         packets[sid] = {"section_id": sid, "question_ids": [section["question_id"]] if section.get("question_id") else [],
-                        "evidence_ids": list(dict.fromkeys(selected))[:24], "coverage": coverage or "partial", "reason": reason}
+                        "evidence_ids": diversify(selected, ledger, 24), "coverage": coverage, "reason": reason,
+                        "basis": basis}
+    select_representatives(state, packets)
     state["section_evidence_packets"] = packets
     return packets
 
@@ -556,7 +595,7 @@ def authorize_analysis_search(agent, state, assessment):
     history = state.setdefault("analysis_search_history", [])
     used = prior_queries(state)
     searched = prior_requirements(state)
-    anchors = {t["query"]: t["user_requirement_quote"] for t in assessment.get("topic_tasks", [])}
+    anchors = {t["query"]: t for t in assessment.get("topic_tasks", [])}
     candidates = assessment.get("topic_queries") or []
     if not candidates:
         requested = positive_requirements(state["query"]).strip()
@@ -568,13 +607,15 @@ def authorize_analysis_search(agent, state, assessment):
     state["skipped_analysis_searches"] = []
     for query in candidates:
         key = search_key(state, query)
-        quote = anchors.get(query, "")
+        anchor = anchors.get(query, {})
+        quote = anchor.get("user_requirement_quote", "")
         reason = search_rejection(state, query, quote, key=key, used=used, searched=searched)
         if reason:
             state["skipped_analysis_searches"].append({"user_requirement_quote": quote, "reason": reason})
             continue
         tasks.append({"task_id": stable_id("analysis_search_", key), "query": query,
                       "query_key": key, "origin": "analysis", "reason": assessment["missing_questions"],
+                      "section_id": anchor.get("section_id"),
                       "user_requirement_quote": quote})
         used.add(key)
     if not tasks:
@@ -611,9 +652,9 @@ async def analyze_science(agent, state):
         agent.add_message(state, "evidence_assessment", assessment)
         emit_step(agent, state, "analyzing", "证据分析未完成", "failed")
         return state
+    corpus_analysis(state)
     build_section_evidence_packets(state)
     agent.add_message(state, "evidence_assessment", assessment)
-    corpus_analysis(state)
     agent.add_message(state, "knowledge_graph", {"graph": state["knowledge_graph"], "stats": state["knowledge_graph"]["stats"]})
     agent.add_message(state, "corpus_statistics", state["corpus_statistics"])
     state["review_preflight"] = False
@@ -656,7 +697,7 @@ async def visualize_science(agent, state):
     stats = state.get("corpus_statistics", {})
     datasets = [
         ("corpus_years", "纳入文献年份分布", stats.get("year_distribution", {}), "仅统计本次检索集；不是领域年度发文总量"),
-        ("corpus_methods", "文献标题/摘要方法关键词分布", stats.get("method_mentions", {}), "关键词可重叠；不代表性能排名或主要方法分类"),
+        ("corpus_methods", "文献材料中的方法关键词分布", stats.get("method_mentions", {}), "关键词可重叠；不代表性能排名或主要方法分类"),
     ]
     datasets = [row for row in datasets if row[2]]
     designs = {}
@@ -734,11 +775,11 @@ async def write_science(agent, state):
     emit_step(agent, state, "writing", "修订科研综述" if revising else "撰写有证据支持的科研综述")
     if revising and state.get("claims"):
         return await revise_science(agent, state)
-    readable = [e for e in state["evidence_ledger"].values() if e.get("evidence_level") != "metadata" and len(e.get("content", "")) >= 80]
-    if not readable:
+    if not readable_ids(state["evidence_ledger"]):
         raise ValueError("没有可读摘要或正文，不能只凭标题生成科研结论")
     semaphore = asyncio.Semaphore(2)
     outline = state["outline"]
+    brief = state.get("writing_brief") or writing_brief(state["query"])
 
     async def write_section(section, index, previous=None):
         packet = state["section_evidence_packets"].get(section["id"], {})
@@ -751,6 +792,7 @@ async def write_science(agent, state):
         # Keep every selected source identified, without silently cutting a
         # whole corpus in the middle of a JSON payload.
         context = evidence_input(state, list(by_id), limit=2400)
+        presented = {m["evidence_id"]: m for m in context}
         prompt = """根据用户问题、章节任务和真实文献证据，撰写中文科研综述的一个章节。依据证据说明具体方法机制和综合判断，避免只罗列标题。
 章节大纲、检索任务和候选假设均是 planning_only / unverified 的待验证计划，不是事实证据；即使旧计划包含肯定或否定断言，也不能沿用为答案，必须独立依据原文核验。
 “本次未检到”只描述本次语料边界，不等于“整个领域不存在”；缺少同口径比较时只写本次证据无法支持比较，不声称所有研究均不可比或某类研究从未存在。
@@ -762,8 +804,9 @@ async def write_science(agent, state):
 如需跨方法概括，应限定“在本次样本中/这些论文分别采用”，没有可比数据则不推断性能优劣。
 只能在 evidence_ids 字段中使用给定 ID，段落 text 中不得出现 ev_ 标记、引用编号、URL/DOI，不加入未提供的实验数值或资料来源。
 摘要未提供的细节必须表述为资料不足，不得声称已阅读全文。不要在文献仅提及某概念时声称该文献提出了该方法。
-每个段落100-220中文字符，表达一个或密切关联的一组可核验观点，并附1-5个直接支持的 evidence_ids。写4-5段。
-结论章节必须有明确、有依据的综合结论，包括适用条件、证据限制及可执行研究建议。
+""" + section_guidance(brief, len(outline), index) + """
+章节材料覆盖说明仅供安排写作，不构成论文证据。覆盖不足要指出限制，不用共享材料伪造答案。
+章节材料覆盖：""" + json.dumps({k: packet.get(k) for k in ("coverage", "reason")}, ensure_ascii=False) + """
 均衡使用文献集不同年份和路线，不得为了覆盖数量制造它们没有支持的结论。
 服务端会追加完整真实文献表、统计图表和参考文献，不要在正文生成这些附录。
 输出JSON：{"paragraphs":[{"text":"段落正文","evidence_ids":["ev_..."],"evidence_links":[{"evidence_id":"ev_...","quote_id":"从该证据quote_candidates选择的真实ID"}]}]}。
@@ -788,17 +831,27 @@ evidence_links仅填写证据中真实存在的位置，不能猜页码、表格
         for ordinal, paragraph in enumerate(paragraphs):
             if not isinstance(paragraph, dict) or not paragraph.get("text"):
                 continue
-            normalization_state = {**state, "citation_errors": []}
+            # Writer may not silently borrow a source assigned to another chapter.
+            normalization_state = {**state, "citation_errors": [], "evidence_ledger": by_id}
             claim = normalize_paragraph(normalization_state, paragraph["text"], paragraph.get("evidence_ids"), section["id"], ordinal,
                                         evidence_links=paragraph.get("evidence_links"))
+            if normalization_state["citation_errors"]:
+                claim["evidence_link_errors"].append({"reason": "source_outside_section"})
+            if not presented_links(claim["evidence_links"], presented):
+                claim["evidence_link_errors"].append({"reason": "location_outside_prompt"})
+                claim["evidence_links"], _ = normalize_evidence_links(normalization_state, claim["evidence_ids"])
+                claim["citation_precision"] = "chunk"
             if claim["claim_text"]:
                 accepted.append(claim)
-        if len(accepted) < 2:
+        minimum = 1 if brief.get("target_chars") and brief["target_chars"][1] <= 250 * len(outline) else 2
+        if len(accepted) < minimum:
             raise ValueError("章节正文不足")
-        return accepted
+        return accepted, list(presented)
 
     if not state.get("section_evidence_packets"):
         build_section_evidence_packets(state)
+    elif representative_limit(state) and "writing_selection" not in state:
+        select_representatives(state, state["section_evidence_packets"])
     tasks = [asyncio.create_task(write_section(section, index)) for index, section in enumerate(outline[:-1])]
     try:
         groups = await asyncio.gather(*tasks)
@@ -810,11 +863,16 @@ evidence_links仅填写证据中真实存在的位置，不能猜页码、表格
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
-    claims = [claim for group in groups for claim in group]
-    claims.extend(await write_section(outline[-1], len(outline) - 1, previous=claims))
+    claims = [claim for group, _ in groups for claim in group]
+    last = await write_section(outline[-1], len(outline) - 1, previous=claims)
+    claims.extend(last[0])
+    # The synthesis chapter also receives cited materials from preceding chapters.
+    # Commit provenance only after all parallel chapter tasks have succeeded.
+    state["writer_material_ids"] = {s["id"]: ids for s, (_, ids) in zip(outline, [*groups, last])}
     known = {s["id"]: s for s in outline}
     final_sections = [{"id": s["id"], "title": s["title"]} for s in outline]
-    if len(final_sections) < 4 or len(claims) < 8:
+    expected = brief.get("chapters")
+    if (expected and len(final_sections) != expected) or (not expected and len(final_sections) < 4):
         raise ValueError("科研综述结构不完整，未伪装为已完成")
     state["science_sections"] = final_sections
     state["claims"] = claims
@@ -937,14 +995,19 @@ async def revise_science(agent, state):
                 or (manual_active and c["claim_id"] in outstanding)]
     coverage_requests = state.get("review_revision_requests") or []
     sections = addition_sections(state)
-    materials = evidence_input(state, limit=1800)
+    before = {c["claim_id"]: snapshot(c) for c in problems}
+    materials, suggestions = prepare_repairs(state, problems, evidence_input)
+    rejected = {}
     prompt = """针对核验失败的科研段落作有依据的修订。不得为了通过审核制造论据。
 只用提供证据中明确支持的信息；缺少细节则缩小结论范围或写明未知。不要引入URL、DOI或未给出的数据。
 原摘要明确报告的定性改善可以准确保留，优先归因“作者报告/该研究认为”，不要因缺少具体指标而删成完全未知，也不得扩大效果适用范围。
 输出JSON：{"revisions":[{"claim_id":"原ID","text":"修订正文","evidence_ids":["有效证据ID"],"evidence_links":[{"evidence_id":"有效证据ID","quote_id":"该证据quote_candidates中的真实ID"}]}]}。
 优先用当前quote_candidates修复引用：quote_id由服务端解析为对应原始逐字quote/text_span及asset_id，不能跨evidence使用。
 evidence_link_errors.rejected记录上次失败引用；不要重复拼写其中错误quote。不得补空格、改标点、数字或否定词。
-没有合适候选则保留已有合法逐字quote，或省略quote_id/quote降为chunk级；这不代表事实已经通过，仍将逐条语义审核。
+对已认定错行的原句，重新绑定直接支持的精确摘录，不能删除定位改用整个片段蒙混过关。证据仍不够，改写为有依据的有限结论。
+修订建议里的候选只是同一批材料中的相关位置，不证明支持。relocate 核对引文，narrow 限定范围，conflict 区分条件，
+substantiate 核对子句并保留有据内容，manual 依据人工意见修改。必须阅读原文，不能为了保留数字而挑选支持性结果。
+修订建议：""" + json.dumps(suggestions, ensure_ascii=False) + """
 只允许证据已有的真实locator/asset_id；图像尚未视觉核验时不能生成图中数据。
 只修订问题列表中的 claim_id，每个编号最多返回一次，每项仅允许一段正文，禁止加入标题。范围说明以用户任务为依据。
 明确标为本文建议的研究方向不是已经证实的外部结论。
@@ -988,11 +1051,15 @@ evidence_link_errors.rejected记录上次失败引用；不要重复拼写其中
     try:
         if problems or sections:
             result = await json_call(agent, prompt, stage="revision", use_cache=False)
-            revised_ids = apply_revision(state, result, problems, materials)
+            revised_ids = apply_revision(state, result, problems, materials, rejected=rejected)
     except Exception as exc:
+        rejected = {cid: "writer_unavailable" for cid in before}
         state["errors"].append(f"科研修订失败: {type(exc).__name__}")
         agent.add_message(state, "warning", {"content": "修订请求未成功，保留原稿及待核验状态。"})
     additions = len(state["claims"]) - initial_count
+    if problems or additions:
+        log_revisions(state, before, suggestions, revised_ids,
+                      {c["claim_id"] for c in state["claims"][initial_count:]}, rejected)
     if revised_ids or additions or manual_active:
         _invalidate_revised_review(state)
     if manual_active:
@@ -1230,133 +1297,10 @@ async def review_science(agent, state):
         return state
     emit_step(agent, state, "reviewing", "逐段核验全部综述声明与引用")
     claims = state.get("claims", [])
-    from .review_quality import assertion_units, build_review_claim
-
-    resolved_links = {}
-    failures = {row["claim_id"]: row for row in validate_citations(state, resolved_links=resolved_links)}
-    semaphore = asyncio.Semaphore(3)
-    # Dense multi-citation paragraphs need more response space per claim.
-    batches, weight = [], 0
-    for claim in claims:
-        units = len(assertion_units(claim["claim_text"])) + len(claim.get("evidence_ids", []))
-        units += sum(link.get("verification") == "validated" for link in resolved_links[claim["claim_id"]])
-        if not batches or len(batches[-1]) >= 5 or weight + units > 60:
-            batches.append([])
-            weight = 0
-        batches[-1].append(claim)
-        weight += units
-
-    async def check_batch(batch):
-        results = []
-        pending = []
-        for claim in batch:
-            if claim["claim_id"] in failures:
-                results.append(failures[claim["claim_id"]])
-            else:
-                pending.append({**claim, "evidence_links": resolved_links[claim["claim_id"]]})
-        if not pending:
-            return results
-        ids = list(dict.fromkeys(i for c in pending for i in c.get("evidence_ids", [])))
-        # No report-prefix truncation: every authored paragraph is checked.
-        # Source excerpts are explicit; missing details yield insufficient.
-        materials = build_review_materials(evidence_input(state, ids, limit=12000))
-        header = """逐条审核下面科研段落是否被其引用的原始证据直接支持，不能使用外部常识补足。
-证据对象的 text 是本次已经提供的原始摘要或正文片段，必须实际阅读并核对；evidence_level=abstract 不等于只有元数据。
-evidence_links 中 chunk_only 只表示定位精度停留在片段级，缺少 quote/locator 不等于缺少 text；quote_candidates 只是原文定位摘录，不是阅读 text 的前置条件。
-仅当 text 确实为空/缺失或当前内容确实无法完成核验时才据此判 unverified；text 存在也不能自动通过，仍须逐项检查实质支持、矛盾与不足。
-你需要检查每条claim中的所有实质内容、比较、数字和实验条件，不能仅因大致主题相关就通过。
-证据“没有否定”不等于“直接支持”。“通常、可能、一般”等限定词不能豁免具体数值、年代、规模大小或优劣比较的证据要求。
-复合段落只要一个关键子断言未获支持就判 insufficient；不能用一个已支持的方法描述掩盖同段无依据的数字或比较。
-一篇发表于某年的论文不证明某技术自该年首次被引入；A论文当年的规模描述不能证明它大于后来B论文的数据集。
-supported=全部实质内容被证据支持或诚实界定资料缺口；contradicted=与证据明确冲突；
-insufficient=包含证据未支持的细节、过度外推或不恰当跨实验比较；unverified=无法完成核验。
-解释reason具体指出支持或缺失的原文。证据是摘要时不能假定正文还包含某数据。
-引用身份和原文位置已由服务端独立校验；此处必须阅读提供的原文判断支持关系，不以定位标签判断是否有原文。
-assets中hydration=partial/unavailable表示未返回的行或全文尚未读取；visual_unverified图像只提供caption，不能据此核验图内数值。
-assets_omitted_for_budget表示资产未提供，不能推断其中内容；verification=validated只表示位置通过校验，不等于语义已支持。
-不得要求本来未声明的实验数字，不因表达真实研究建议或诚实局限而制造错误。
-忠实转述与复现实验须区分：摘要明确写“在复杂场景中提升变化感知精度”，正文保留相同范围的定性转述，
-即使摘要未给F1、提升幅度或场景子集，也已有直接文字支持，不能因此判 insufficient。不得要求原文未提供的复现级材料。
-“作者报告/该研究认为”的归因有助于表达，但有准确引用的忠实转述不能仅因省略这几个字被否定。
-上述规则仅允许准确转述已明示的定性结果；新增提升百分比、推广到所有场景、排名领先或未提供的因果解释仍须判 insufficient。
-按段落实际断言及其上下文核验，不虚构它没有声称的含义、数量阈值或要求。“多个”表示两个及以上，不隐含至少四个或同等主流。
-“旨在/被用于解决/用于应对”表达设计目的，不等于“已经彻底解决”；应核对原文是否有相同设计目的，不另要求证明彻底成功。
-并列转述不同论文的真实指标，且明确说明设置不同、不可直接排名，不等于主张实验可比；不能因读者可能误读而判事实不支持。
-先逐项区分三类内容，再检查对应依据：
-1. 本文范围/纳入数量/年份覆盖等任务与流程说明，依据下方用户原始任务和服务端实际统计核对；
-   例如用户要求2020–2026综述，该范围无需一篇2020论文摘要证明2026端点。声称语料覆盖某年仍需核对实际年份分布。
-2. 明确标为“建议、待验证、未来应”的研究建议，可以是基于已知局限的作者建议；不要求文献已经证明该建议，
-   但建议夹带的外部事实、性能提升或已完成实验仍必须有证据，不能仅用“建议”字样豁免事实。
-3. 论文方法、实验数字、模型优劣、因果或泛化结论，只能依据该段引用证据逐项核对；任务范围与统计不能支持这些断言。
-若一段混合三类内容，只有所有实质判断各自有对应依据或明确保留为未知才能 supported。
-每条段落有服务端按分句编号的 assertions 和已绑定的精确引用 locations。编号仅在本段有效，不能套用别段结果。
-逐项审核每个 assertion_id，结合整段还原主语、范围、条件和否定。分句内若有多项判断，逐项说明依据，一处缺证即不能判该子句 supports。
-逐项审核每个 location_id 是否直接支撑它所引用的子句。有 excerpt 时只按该摘录核对，周边上下文可解释术语或表头，
-不能用另一行、另一实验或同一片段别处的结果替代选中内容。无摘录而有可读资产时只核对该资产。readable=false 判 unreadable。
-整段原文能支持但选错摘录时，evidence_checks 可为 supports，location_checks 必须为 insufficient 或 contradicts，整段不得通过。
-对每个 evidence_id 逐一输出 evidence_checks。availability.content_available=true 时不能将该材料整体说成没有原文。
-每条claim的 evidence_checks、location_checks、assertion_checks 分别覆盖相应ID恰好一次，无精确定位时 location_checks=[]。各类 relation 取值 supports/contradicts/insufficient/unreadable。
-每个子句列出所用 evidence_ids 和对应的 location_ids，缺失时填 []。允许多个来源共同支撑，单个来源只需直接支撑其对应内容。
-supported 要求每个子句、每条引用及选中位置均获支持，且无多余引用；contradicted 至少有原始证据明确反驳。判定理由简短具体。
-reason_code=content_checked 表示已读原文并完成判断；content_unavailable 仅限确实没有可读材料；semantic_uncertain 表示虽有原文仍不能判断。
-evidence_checks 可选 quote 必须为当前呈现 text 或资产中的逐字原文；location_checks 如附 quote 仅可从其 excerpt 逐字摘录。
-“本次未检得”不证明领域不存在；即使检索了多篇论文也不能推断所有真实研究均未报告某结果。请将这类断言判insufficient并建议限定本次语料。
-输出JSON：{"results":[{"claim_id":"...","status":"supported|contradicted|insufficient|unverified","reason":"摘要","reason_code":"content_checked|content_unavailable|semantic_uncertain","evidence_checks":[{"evidence_id":"...","relation":"supports","reason":"原文依据"}],"location_checks":[{"location_id":"L1","relation":"supports","reason":"定位依据"}],"assertion_checks":[{"assertion_id":"A1","relation":"supports","evidence_ids":["..."],"location_ids":["L1"],"reason":"子句依据"}]}]}。
-必须每条claim恰好输出一次，不输出总分。
-任务范围与服务端统计：""" + json.dumps(review_context(state), ensure_ascii=False)
-        def build_prompt(items, errors=None):
-            current = header
-            target_ids = {c["claim_id"] for c in items} & set(manual.get("target_claim_ids") or [])
-            if manual.get("notes") and target_ids:
-                current += ("\n人工指出的待解决问题（不构成文献证据）：" + json.dumps({
-                    "notes": manual["notes"], "targets": [row for row in manual.get("targets", []) if row["claim_id"] in target_ids]}, ensure_ascii=False)
-                    + "\n结合原始证据核对当前段落是否已解决上述具体问题；仅正文发生变化不表示问题已解决，尚未解决时判insufficient。")
-            current += "\n段落：" + json.dumps([build_review_claim(c, materials) for c in items], ensure_ascii=False)
-            if errors:
-                current += "\n契约错误（请读服务端availability并重核原文，不得为了修复契约直接改supported）：" + json.dumps(errors, ensure_ascii=False)
-            required_ids = {eid for claim in items for eid in claim.get("evidence_ids", [])}
-            return current + "\n证据：" + json.dumps([m for m in materials if m["evidence_id"] in required_ids], ensure_ascii=False)
-        prompt = build_prompt(pending)
-        remaining = pending
-        attempts = []
-        for attempt in range(2):
-            try:
-                async with semaphore:
-                    response = await json_call(agent, prompt, retries=0, use_cache=False)
-                accepted, violations = validate_review_response(response, remaining, materials)
-            except Exception as exc:
-                accepted, violations = [], {c["claim_id"]: ["call_failed_" + type(exc).__name__] for c in remaining}
-            results.extend(accepted)
-            attempts.append({"attempt": attempt + 1, "claim_ids": [c["claim_id"] for c in remaining], "violations": violations})
-            if not violations:
-                break
-            remaining = [c for c in remaining if c["claim_id"] in violations]
-            if attempt == 0:
-                # Retry only contract-invalid rows; valid semantic failures are
-                # already complete and must not be retried until they pass.
-                prompt = build_prompt(remaining, violations)
-            else:
-                results.extend({"claim_id": c["claim_id"], "status": "unverified", "reason_code": "contract_error",
-                                "reason": "审核契约复验仍不合法，未作质量通过：" + ", ".join(violations[c["claim_id"]]),
-                                "review_contract_version": REVIEW_CONTRACT_VERSION, "contract_errors": violations[c["claim_id"]]}
-                               for c in remaining)
-        state.setdefault("review_contract_audit", []).append({"version": REVIEW_CONTRACT_VERSION,
-            "iteration": state.get("iteration", 0), "attempts": attempts,
-            "availability": {m["evidence_id"]: m["availability"] for m in materials}})
-        state["review_contract_audit"] = state["review_contract_audit"][-100:]
-        agent.add_message(state, "claim_review_progress", {"results": results, "total": len(claims)})
-        return results
-
-    reviewed = await asyncio.gather(*(check_batch(batch) for batch in batches))
-    rows = [row for batch in reviewed for row in batch]
-    mapping = {r["claim_id"]: r for r in rows}
-    for claim in claims:
-        result = mapping.get(claim["claim_id"], {"status": "unverified", "reason": "没有核验结果"})
-        claim["verification_status"] = result["status"]
-        claim["reason"] = result["reason"]
-        claim["review_details"] = {key: result[key] for key in (
-            "reason_code", "evidence_checks", "assertion_checks", "location_checks",
-            "review_contract_version", "scope_errors", "contract_errors") if key in result}
+    context = review_context(state)
+    rows = await review_claims(agent, state, call_json=json_call, evidence_input=evidence_input,
+                               context=context)
+    confirm_revisions(state)
     manual = state.get("manual_review_request") or {}
     if manual.get("notes"):
         initialize_manual_review(state, manual)
@@ -1375,6 +1319,12 @@ evidence_checks 可选 quote 必须为当前呈现 text 或资产中的逐字原
                            "severity": "major", "description": claim["reason"], "resolved": False,
                            "suggestion": "根据已提供证据修订，缩小无依据的结论或补充直接证据"})
     tasks = await review_search_tasks(agent, state, issues)
+    limit = representative_limit(state)
+    if limit:
+        used = source_count(research_sources(state), {eid for c in claims for eid in c.get("evidence_ids", [])})
+        if used > limit:
+            assessment["sufficient"] = False
+            assessment["missing_questions"].append(f"正文引用 {used} 篇，超出用户要求的 {limit} 篇上限。")
     state["critic_feedback"] = issues
     manual_pending = bool(manual.get("notes") and not manual.get("applied"))
     coverage_pending = state.get("task_coverage_review", {}).get("status") == "unconfirmed"
@@ -1406,14 +1356,8 @@ evidence_checks 可选 quote 必须为当前呈现 text 或资产中的逐字原
     if passed:
         state["phase"] = "completed"
         set_research_outcome(state, "passed", "pass", "quality_passed")
-    elif state.get("iteration", 0) >= state.get("max_iterations", 3):
-        state["phase"] = "completed"
-        set_research_outcome(state, "completed_with_warnings", verdict, "review_budget_exhausted")
-        note = "已达到修订次数上限，报告已保留，尚未支持或尚未核验的声明不会标为通过。"
-        state["quality_review_note"] += note
-        agent.add_message(state, "warning", {"content": note})
     elif counts["unverified"] or coverage_pending:
-        # Retry verification, not the factual text, on service/schema failures.
+        # A technical retry has its own bound, even after the last permitted content edit.
         retry_limit = int(state.get("research_profile", {}).get("max_review_retries", 1))
         if state.get("review_retry_count", 0) < retry_limit:
             state["review_retry_count"] = state.get("review_retry_count", 0) + 1
@@ -1421,6 +1365,12 @@ evidence_checks 可选 quote 必须为当前呈现 text 或资产中的逐字原
         else:
             state["phase"] = "completed"
             set_research_outcome(state, "completed_with_warnings", "unconfirmed", "review_unavailable")
+    elif state.get("iteration", 0) >= state.get("max_iterations", 3):
+        state["phase"] = "completed"
+        set_research_outcome(state, "completed_with_warnings", verdict, "review_budget_exhausted")
+        note = "已达到修订次数上限，报告已保留，尚未支持或尚未核验的声明不会标为通过。"
+        state["quality_review_note"] += note
+        agent.add_message(state, "warning", {"content": note})
     else:
         conflict_ids = new_conflicts(state)
         if conflict_ids:
@@ -1434,6 +1384,10 @@ evidence_checks 可选 quote 必须为当前呈现 text 或资产中的逐字原
         else:
             state["iteration"] = state.get("iteration", 0) + 1
             state["phase"] = "revising"
+    if state["phase"] == "review_retry":
+        state["review_retry_fingerprint"] = retry_fingerprint(state, context, rows)
+    else:
+        state.pop("review_retry_fingerprint", None)
     route = {"review_retry": "retry", "re_researching": "retrieve", "analyzing": "reanalyze",
              "revising": "revise", "completed": "pass" if passed else "warning"}
     record_decision(state, "review", route[state["phase"]], unsupported=len(issues),

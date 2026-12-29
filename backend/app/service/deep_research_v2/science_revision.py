@@ -2,7 +2,8 @@
 import re
 from collections import Counter
 
-from .evidence import normalize_paragraph
+from .citation_repair import draft_identity
+from .evidence import normalize_paragraph, presented_links
 from .manual_review import body_key
 from .review_quality import build_review_materials
 
@@ -20,12 +21,14 @@ def addition_sections(state):
                        if target.get("reason") in reasons}
 
 
-def _paragraph(state, edit, section_id, ordinal, readable):
+def _paragraph(state, edit, section_id, ordinal, readable, presented):
     text, ids = edit.get("text"), edit.get("evidence_ids")
     if (not isinstance(text, str) or not isinstance(ids, list) or not ids
             or any(not isinstance(eid, str) or eid not in readable for eid in ids)):
         return None
     row = normalize_paragraph(state, text, ids, section_id, ordinal, evidence_links=edit.get("evidence_links"))
+    if not presented_links(row["evidence_links"], presented):
+        return None
     body = row["claim_text"]
     # One model item cannot introduce a heading or several paragraphs.
     if (not body or row["evidence_link_errors"]
@@ -34,9 +37,16 @@ def _paragraph(state, edit, section_id, ordinal, readable):
     return row
 
 
-def apply_revision(state, result, problems, materials):
+def apply_revision(state, result, problems, materials, *, rejected=None):
     """Validate against the evidence supplied to Writer. Review still decides factual support."""
     claims = state["claims"]
+    if rejected is None:
+        rejected = {}
+    presented = {item["evidence_id"]: item for item in materials}
+    manual = state.get("manual_review_request") or {}
+    manual_targets = set(manual.get("target_claim_ids") or []) if not manual.get("applied") else set()
+    past = {entry["before"]["identity"] for entry in state.get("revision_log", [])
+            if entry.get("before") and entry.get("change") != "unchanged"}
     allowed = {c["claim_id"] for c in problems}
     ids = Counter(c["claim_id"] for c in claims)
     readable = {item["evidence_id"] for item in build_review_materials(materials)
@@ -54,21 +64,39 @@ def apply_revision(state, result, problems, materials):
     for ordinal, claim in enumerate(claims):
         cid, sid = claim["claim_id"], claim["section_id"]
         edit = edits.get(cid)
-        if not edit or edit.get("section_id", sid) != sid:
+        if cid not in allowed:
             continue
-        replacement = _paragraph(state, edit, sid, ordinal, readable)
+        if not edit or edit.get("section_id", sid) != sid:
+            rejected[cid] = "missing_edit" if cid not in edits else "ambiguous_edit"
+            continue
+        replacement = _paragraph(state, edit, sid, ordinal, readable, presented)
         if not replacement:
+            rejected[cid] = "invalid_edit"
             continue
         key = body_key(replacement["claim_text"])
         if key == body_key(claim["claim_text"]):
             replacement["claim_text"] = claim["claim_text"]
+            # A wrong-row finding cannot be cleared by deleting the pointer.
+            failed = {item.get("evidence_id") for item in
+                      (claim.get("review_details") or {}).get("location_checks", [])
+                      if item.get("relation") != "supports"}
+            exact = {link["evidence_id"] for link in replacement["evidence_links"]
+                     if link.get("quote") or link.get("selected_row_text")}
+            if failed and (not exact or (failed & set(replacement["evidence_ids"])) - exact):
+                rejected[cid] = "lost_location"
+                continue
             if (claim.get("evidence_ids") == replacement["evidence_ids"]
                     and claim.get("evidence_links") == replacement["evidence_links"]
                     and not claim.get("evidence_link_errors")):
+                rejected[cid] = "unchanged"
                 continue
         elif key in texts:
+            rejected[cid] = "duplicate_body"
             continue
         replacement["claim_id"] = cid
+        if cid not in manual_targets and draft_identity(replacement) in past:
+            rejected[cid] = "repeated_draft"
+            continue
         replacements[cid] = replacement
         texts.add(key)
 
@@ -79,7 +107,7 @@ def apply_revision(state, result, problems, materials):
         sid = item.get("section_id") if isinstance(item, dict) else None
         if not isinstance(sid, str) or sid not in sections:
             continue
-        row = _paragraph(state, item, sid, len(claims) + len(accepted), readable)
+        row = _paragraph(state, item, sid, len(claims) + len(accepted), readable, presented)
         if not row or row["claim_id"] in ids or body_key(row["claim_text"]) in texts:
             continue
         accepted.append(row)

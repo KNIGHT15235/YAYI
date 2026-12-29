@@ -4,6 +4,7 @@ export interface Paper {
   id?: string | number
   source_id?: string
   evidence_id?: string
+  evidence_ids?: string[]
   title: string
   url?: string
   doi?: string
@@ -17,7 +18,7 @@ export interface Paper {
   evidence_level?: string
   locator?: DocumentLocator
   locators?: DocumentLocator[]
-  assets?: DocumentAsset[]
+  assets?: (DocumentAsset & { document_id?: string })[]
   document_id?: string
   knowledge_base_id?: string
   document_version?: number | string
@@ -27,9 +28,14 @@ export interface Paper {
 
 export interface ClaimEvidenceLink {
   evidence_id: string
+  document_id?: string
+  knowledge_base_id?: string
+  chunk_id?: string
   asset_id?: string
   locator?: DocumentLocator
   quote?: string
+  quote_id?: string
+  selected_row_text?: string
   text_span?: [number, number] | { start: number; end: number }
   precision?: string
   document_version?: number | string
@@ -41,7 +47,7 @@ interface UnitCheck {
 }
 
 interface ClaimDetails {
-  assertion_checks?: (UnitCheck & { assertion_id: string; text: string })[]
+  assertion_checks?: (UnitCheck & { assertion_id: string; text: string; evidence_ids?: string[]; location_ids?: string[] })[]
   location_checks?: (UnitCheck & { location_id: string; evidence_id: string; excerpt?: string })[]
   evidence_checks?: (UnitCheck & { evidence_id: string })[]
 }
@@ -103,7 +109,76 @@ export function claimReview(claim: Claim, verification?: ClaimVerification) {
   return { status, reason: claim.reason || result?.reason, flags }
 }
 
+export type ReadingCell = 'method' | 'setting' | 'result' | 'limitation'
+export type Pointer = Pick<ClaimEvidenceLink, 'asset_id' | 'locator' | 'document_version' | 'document_id' | 'knowledge_base_id' | 'chunk_id' | 'text_span'>
+export type Passage = Pointer & { quote_id: string; excerpt: string }
+export type SourceComparison = { evidence_id: string; cells: Partial<Record<ReadingCell, Passage>> }
+export interface SectionBrief {
+  id: string
+  title: string
+  question: string
+  queries: string[]
+  coverage: string
+  reason: string
+  basis: string
+  evidence_ids: string[]
+  sources: number
+  retrieved: number
+  cited: number
+  claims: number
+  supported: number
+}
+
+export interface DraftExcerpt {
+  identity: string
+  text: string
+  status: string
+  reason: string
+  sources: { evidence_id: string; quote_id?: string; excerpt: string; version?: number | string }[]
+}
+export interface RevisionRecord {
+  claim_id: string
+  section_id: string
+  iteration: number
+  action: string
+  change: 'added' | 'text' | 'citation' | 'unchanged'
+  signals: string[]
+  candidates: { quote_id: string; evidence_id: string; origin: string; title?: string; version?: string | number; excerpt?: string }[]
+  before?: DraftExcerpt
+  after: DraftExcerpt
+  recheck: string
+  rejection?: string
+}
+export interface ResearchBrief {
+  query: string
+  writing: { title?: string; chapters?: number; target_chars?: number[]; representative_limit?: number }
+  scope: 'public' | 'mixed' | 'local' | 'none'
+  sources: number
+  readable_sources: number
+  cited_sources: number
+  fragments: number
+  readable_fragments: number
+  body_chars: number
+  levels: Record<string, number>
+  sections: SectionBrief[]
+  comparisons: SourceComparison[]
+  selection?: { evidence_ids: string[]; sections: string[]; direct: string[]; pinned: boolean; new_methods: string[] }[]
+  paper_tags: Record<string, string[]>
+  year_distribution: Record<string, number>
+  method_mentions: Record<string, number>
+  limitations: string[]
+  gaps: string[]
+  task_status: string
+  signals: Record<string, string[]>
+  trace: { node: string; outcome: string; iteration: number; checked?: number; total?: number; unsupported?: number; new_evidence?: number; missing?: number }[]
+  revisions: RevisionRecord[]
+  omitted_revisions: number
+  analysis_searches: number
+  review_searches: number
+}
+
 export interface ScienceResearchData {
+  researchBrief?: ResearchBrief
   outcome?: string
   reviewVerdict?: string
   stopReason?: string
@@ -170,6 +245,7 @@ export function readScienceData(data: Record<string, any> = {}): ScienceResearch
     outcome: data.outcome || data.research_outcome,
     reviewVerdict: data.review_verdict,
     stopReason: data.stop_reason,
+    researchBrief: data.research_brief,
     papers: data.papers,
     evidenceLedger: data.evidence_ledger,
     claims: data.claims,
@@ -197,6 +273,18 @@ export function resolveLocalDocumentSource(href: string, data?: ScienceResearchD
   return sources[0]
 }
 
+/** A table and its containing document must describe the same saved version. */
+export function sourceVersionMatches(paper: Paper | undefined, pointer?: Pointer) {
+  if (!paper || (['document_version', 'document_id', 'knowledge_base_id', 'chunk_id'] as const)
+    .some(key => pointer?.[key] != null && String(pointer[key]) !== String(paper[key]))) return false
+  // Older message snapshots may omit asset bodies. Only the authenticated
+  // document viewer can fetch those. An explicitly conflicting asset is stale.
+  if (!pointer?.asset_id || !paper.assets) return true
+  const matches = paper.assets.filter(item => item.asset_id === pointer.asset_id)
+  return matches.length === 1 && (['document_id', 'document_version'] as const).every(key =>
+    matches[0][key] == null || String(matches[0][key]) === String(paper[key]))
+}
+
 /** Resolve only links belonging to the displayed report version, never another run. */
 export function resolveClaimEvidence(href: string, data?: ScienceResearchData | null) {
   if (!href.startsWith('#claim-evidence:')) return undefined
@@ -207,6 +295,7 @@ export function resolveClaimEvidence(href: string, data?: ScienceResearchData | 
     const link = claim?.evidence_links?.[Number(parts[1])]
     const evidence = link && data?.evidenceLedger?.[link.evidence_id]
     if (!claim || !link || !evidence || !claim.evidence_ids.includes(link.evidence_id)) return undefined
+    if (!sourceVersionMatches(evidence, link)) return undefined
     return { claim, link, evidence }
   } catch { return undefined }
 }

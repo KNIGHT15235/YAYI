@@ -117,6 +117,8 @@ class ResearchState(TypedDict):
     supplementary_origin: Optional[str]
     return_phase: str
     claim_verification: Dict[str, Any]
+    revision_log: List[Dict[str, Any]]  # Version-bound before/after evidence and full recheck
+    omitted_revision_count: int
     review_contract_audit: List[Dict[str, Any]] # Bounded actual reviewer-input/contract attempt summaries
     manual_review_request: Dict[str, Any]     # Frozen edit baselines; application and verification are independent
     corpus_statistics: Dict[str, Any]
@@ -126,7 +128,11 @@ class ResearchState(TypedDict):
     review_search_tasks: List[Dict[str, Any]] # Review 授权的具体缺证任务
     research_tasks: List[Dict[str, Any]]     # Planner: section/question/query contracts
     retrieval_evidence_links: Dict[str, Any] # Acquired evidence -> retrieval task provenance
+    writing_brief: Dict[str, Any]
+    comparison_rows: List[Dict[str, Any]]
+    writing_selection: List[Dict[str, Any]]  # Optional representative-paper subset
     section_evidence_packets: Dict[str, Any] # Analysis-approved chapter evidence packets
+    writer_material_ids: Dict[str, List[str]]  # What the initial section prompts actually received
     analysis_search_history: List[Dict[str, Any]]
     skipped_analysis_searches: List[Dict[str, str]]
     analysis_decision: str                  # pending/pass/retrieve/degraded/stop
@@ -142,6 +148,7 @@ class ResearchState(TypedDict):
     decision_trace: List[Dict[str, Any]]   # 各阶段的决策、原因和迭代轮次
     node_timings: List[Dict[str, Any]]
     review_retry_count: int
+    review_retry_fingerprint: str  # Valid only for an interrupted, unchanged semantic pass
     outcome: str                           # Execution outcome is not a quality verdict
     research_outcome: str                  # Backward-compatible outcome alias
     review_verdict: str
@@ -251,7 +258,7 @@ def create_initial_state(
         pending_search_queries=[],
         research_tasks=[],
         retrieval_evidence_links={},
-        section_evidence_packets={},
+        section_evidence_packets={}, writer_material_ids={},
         analysis_search_history=[],
         analysis_decision="pending",
         decision_trace=[],

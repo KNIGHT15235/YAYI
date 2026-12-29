@@ -92,3 +92,27 @@
   font-size: 13px;
   font-weight: 600;
 }
+
+.report-board {
+  margin: 0 0 18px;
+  min-width: 0;
+
+  > button {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 7px 12px;
+    padding: 11px 15px;
+    cursor: pointer;
+    border: 1px solid #cfdfdc;
+    border-radius: 10px;
+    font-size: 14px;
+    color: #105952;
+    background: #f1f8f6;
+
+    span { color: #50676e; font-size: 13px; }
+    &:hover { background: #e6f3ee; }
+  }
+}

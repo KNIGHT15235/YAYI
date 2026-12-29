@@ -43,7 +43,7 @@ if __name__ == "__main__":
         "test_runtime_configuration",
         "test_agent_request_configuration",
         "test_hybrid_retrieval",
-        "test_science_engine", "test_science_assets", "test_science_recursion",
+        "test_science_engine", "test_science_assets", "test_science_recursion", "test_research_board",
         "test_scout_hypothesis_stage", "test_review_only_pipeline",
         "test_claim_support_contract", "test_async_recovery", "test_replay_evaluation",
         "test_repair_policy", "test_review_quality_contract", "test_manual_review_state",

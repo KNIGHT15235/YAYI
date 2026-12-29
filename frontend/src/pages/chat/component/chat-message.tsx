@@ -1,5 +1,8 @@
 
+import { useState } from 'react'
 import ComSpinner from '@/components/spin/spinner'
+import ResearchBoard from './research-detail/research-board'
+import { boardStatus } from './research-detail/board-model'
 import { ChatRole } from '@/configs'
 import classNames from 'classnames'
 import styles from './chat-message.module.scss'
@@ -25,6 +28,10 @@ function AssistantMessage(props: {
   onStepClick?: (stepId: string) => void
 }) {
   const { item, isEnd, onSend, onStepClick } = props
+  const [expanded, setExpanded] = useState(false)
+  const data = item.scienceData
+  const brief = data?.researchBrief
+  const status = data && brief ? boardStatus(data, brief) : undefined
 
   return (
     <div
@@ -33,7 +40,16 @@ function AssistantMessage(props: {
         styles['chat-message-item--assistant'],
       )}
     >
-      <ClaimEvidenceBoundary data={item.scienceData}>
+      <ClaimEvidenceBoundary data={data}>
+        {brief && data && status && !status.waiting && !item.loading && (
+          <div className={styles['report-board']}>
+            <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              <b>{expanded ? '收起研究看板' : '打开研究看板'}</b>
+              <span>{status.title} · 支持 {status.supported}/{status.count} 条 · 引用 {brief.cited_sources} 篇</span>
+            </button>
+            {expanded && <ResearchBoard data={data} brief={brief} report={item.content} />}
+          </div>
+        )}
         <Result item={item} isEnd={isEnd} onSend={onSend} onStepClick={onStepClick} />
       </ClaimEvidenceBoundary>
 

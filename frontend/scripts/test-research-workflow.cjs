@@ -13,6 +13,8 @@ function load(relative) {
   const loaded = new Module(filename, module)
   loaded.filename = filename
   loaded.paths = Module._nodeModulePaths(path.dirname(filename))
+  const nativeRequire = loaded.require.bind(loaded)
+  loaded.require = id => id === '@/api/research-types' ? load('src/api/research-types.ts') : nativeRequire(id)
   loaded._compile(code, filename)
   return loaded.exports
 }
@@ -318,5 +320,178 @@ test('citation is scoped to displayed report snapshot', () => {
 test('unknown, malformed, and unbound links are rejected', () => {
   for (const href of ['https://example.com', '#claim-evidence:%ZZ:0', '#claim-evidence:claim%3Aa:-1', '#claim-evidence:claim%3Aa:9']) assert.equal(resolveClaimEvidence(href, data), undefined)
   assert.equal(resolveClaimEvidence('#claim-evidence:claim%3Aa:0', { ...data, claims: [{ ...data.claims[0], evidence_ids: [] }] }), undefined)
+})
+
+const { boardStatus, selectPapers, selectedPassage, claimSourceIds, exportStudy } =
+  load('src/pages/chat/component/research-detail/board-model.ts')
+const study = {
+  query: '请比较结果', writing: { title: '方法综述' }, scope: 'local', task_status: 'confirmed',
+  gaps: [], limitations: ['受样本限制'], sources: 2, revisions: [],
+  sections: [{ id: 's1', title: '实验', evidence_ids: ['a2'] }],
+  paper_tags: { one: ['Transformer'], two: ['CNN'] }, comparisons: [
+    { evidence_id: 'a1', cells: { method: { excerpt: '方法一', document_version: 1 } } },
+    { evidence_id: 'a2', cells: { result: { excerpt: '正确引用', document_version: 2 } } },
+  ],
+}
+const review = {
+  researchBrief: study, reviewVerdict: 'pass', outcome: 'passed', evidenceAssessment: { sufficient: true },
+  claimVerification: { total: 1, checked: 1, supported: 1 },
+  claims: [{ claim_id: 'c', section_id: 's1', claim_text: '按同一条件比较。', verification_status: 'supported',
+    evidence_ids: ['a2'], evidence_links: [{ evidence_id: 'a2', document_version: 2, quote: '正确引用' }] }],
+  papers: [{ title: '模型 A', source_id: 'one', evidence_ids: ['a1', 'a2'], year: 2024 },
+    { title: '模型 B', source_id: 'two', evidence_ids: ['b'], year: 2025 }],
+  evidenceLedger: { a1: { title: '模型 A', document_version: 1 },
+    a2: { title: '模型 A', document_version: 2, content: '正确引用', document_id: 'private-doc-uuid' },
+    b: { title: '模型 B' } },
+}
+
+test('research brief survives resume and incremental updates without old claims overriding edits', () => {
+  const restored = readScienceData({ research_brief: study, claims: review.claims })
+  const next = mergeScienceData(restored, { claims: [] })
+  assert.equal(next.researchBrief, study)
+  assert.deepEqual(next.claims, [])
+  assert.equal(mergeScienceData(restored, { research_brief: { ...study, sources: 3 } }).researchBrief.sources, 3)
+})
+test('board requires final scope, complete checks and a supported draft', () => {
+  assert.equal(boardStatus(review, study).verified, true)
+  for (const patch of [{ reviewVerdict: 'unconfirmed' }, { outcome: 'pending' }, { claims: [] },
+    { claimVerification: { total: 1, checked: 0 } }, { evidenceAssessment: { sufficient: false } },
+    { claims: [{...review.claims[0], verification_status: 'pending'}] }, { evidenceLedger: {} }]) {
+    assert.equal(boardStatus({ ...review, ...patch }, study).verified, false)
+  }
+  assert.equal(boardStatus(review, { ...study, gaps: ['缺少跨区结果'] }).title, '任务有缺口')
+  assert.equal(boardStatus(review, { ...study, task_status: 'unconfirmed' }).verified, false)
+})
+test('filters group fragments by paper and retain only material actually supplied to a chapter', () => {
+  const match = (term, f) => selectPapers(review, study, term, f)
+  assert.deepEqual(match('', 'cited').map(r => r.index), [0])
+  assert.deepEqual(match('', 'unused').map(r => r.index), [1])
+  assert.equal(match('transformer', 'year:2024').length, 1)
+  assert.equal(match('不匹配', 'tag:Transformer').length, 0)
+  assert.equal(match('', 'tag:CNN')[0].paper.title, '模型 B')
+  assert.deepEqual(match('', 's1')[0].ids, ['a2'])
+  assert.deepEqual(match('', 's1')[0].entries.map(r => r.evidence_id), ['a2'])
+  assert.deepEqual(claimSourceIds({ evidence_ids: ['a1', 'a2'] }, review), [1])
+})
+test('original text highlighting distinguishes repeated rows and Python Unicode offsets', () => {
+  const source = { title: '中文', content: '🎯数值 1\n数值 1', document_version: 1 }
+  assert.equal(selectedPassage(source, '数值 1').index, -1)
+  assert.equal(selectedPassage(source, '数值 1', { text_span: { start: 6, end: 10 } }).index, 7)
+  assert.equal(selectedPassage(source, '数值 1', { text_span: [0, 4] }).index, -1)
+  assert.equal(selectedPassage(source, '数值 1', { document_version: 2 }), undefined)
+  assert.equal(selectedPassage({ ...source, assets: [{asset_id: 'row', content: '表中记录'}] },
+    '记录', {asset_id: 'row'}).index, 2)
+})
+test('changed document versions cannot be opened as the old claim or shown as confirmed', () => {
+  const stale = { ...review, evidenceLedger: { a2: { title: '模型 A', document_version: 3 } } }
+  assert.equal(resolveClaimEvidence('#claim-evidence:c:0', stale), undefined)
+  assert.equal(boardStatus(stale, study).verified, false)
+  assert.equal(selectPapers(stale, study, '', 's1')[0].entries[0].cells.result, undefined)
+  assert.ok(!exportStudy(stale, study, true).includes('正确引用'))
+})
+test('export retains scope warnings and before/after quotes without private paths or injected markup', () => {
+  const changes = [{ change: 'citation', recheck: 'supported',
+    before: { text: '保留的正文', reason: '指错位置', sources: [{ excerpt: '旧摘录' }] },
+    after: { text: '保留的正文', sources: [{ excerpt: '正确引用' }] } }]
+  const md = exportStudy(review, { ...study, query: '<img src=x> [bad](javascript:test)', gaps: ['缺少跨区结果'], revisions: changes }, true)
+  for (const text of ['离线教学回放', '任务有缺口', '缺少跨区结果', '正确引用', '旧摘录', '指错位置', '〔1〕']) assert.ok(md.includes(text))
+  for (const text of ['<img', '[bad](', 'private-doc-uuid', '#claim-evidence:', '整稿通过']) assert.ok(!md.includes(text))
+  assert.ok(!exportStudy(review, study, false).includes('离线教学回放'))
+})
+test('representative filter keeps the selected document set separate from retrieved sources', () => {
+  const limited = { ...study, writing: { representative_limit: 1 }, selection: [{ evidence_ids: ['a2'] }], cited_sources: 2 }
+  assert.deepEqual(selectPapers(review, limited, '', 'selected').map(r => r.paper.title), ['模型 A'])
+  assert.equal(boardStatus(review, limited).verified, false)
+})
+test('a reused version number cannot move a citation to a different paper, library or fragment', () => {
+  for (const field of ['document_id', 'knowledge_base_id', 'chunk_id']) {
+    const claim = review.claims[0]
+    const source = { ...review, claims: [{...claim, evidence_links: [{...claim.evidence_links[0], [field]: 'earlier'}]}] }
+    assert.equal(resolveClaimEvidence('#claim-evidence:c:0', source), undefined)
+    assert.equal(boardStatus(source, study).verified, false)
+  }
+})
+test('matrix identity belongs to the cited paper and the selected fragment', () => {
+  for (const field of ['document_id', 'knowledge_base_id', 'chunk_id']) {
+    const changed = {...study, comparisons: [{ evidence_id: 'a2', cells: {
+      result: { excerpt: '正确引用', document_version: 2, [field]: 'other' },
+    } }]}
+    assert.equal(selectPapers(review, changed, '', 's1')[0].entries[0].cells.result, undefined)
+  }
+})
+test('reused asset ids do not bind an earlier document version to a later table', () => {
+  const row = {...review.evidenceLedger.a2, assets: [{asset_id: 'A', document_version: 3, content: '正确引用'}]}
+  const first = review.claims[0]
+  const link = {...first.evidence_links[0], asset_id: 'A'}
+  const mixed = {...review, evidenceLedger: {a2: row}, claims: [{...first, evidence_links: [link]}]}
+  assert.equal(resolveClaimEvidence('#claim-evidence:c:0', mixed), undefined)
+  assert.equal(selectedPassage(row, link.quote, link), undefined)
+  assert.equal(boardStatus(mixed, study).verified, false)
+  const section = exportStudy(mixed, study, false).split('## 文献对照')[0]
+  assert.ok(!section.includes(link.quote) && section.includes('引用待核对'))
+})
+test('stale spans prevent a passing status and do not export unrelated quotes', () => {
+  const first = review.claims[0]
+  const link = {...first.evidence_links[0], text_span: {start: 1, end: 5}}
+  const stale = {...review, claims: [{...first, evidence_links: [link]}]}
+  assert.equal(boardStatus(stale, study).verified, false)
+  assert.ok(!exportStudy(stale, study, false).split('## 文献对照')[0].includes(link.quote))
+  const changed = {...review, evidenceLedger: {a2: {...review.evidenceLedger.a2, content: '其他摘录'}}}
+  assert.equal(selectPapers(changed, study, '', 's1')[0].entries[0].cells.result, undefined)
+})
+test('export separates paper excerpts and locates an asset on its own page', () => {
+  const a2 = {...review.evidenceLedger.a2, locator: {page: 1},
+    assets: [{asset_id: 'A', document_version: 2, content: '正确引用', locator: {page: 12}}]}
+  const first = review.claims[0]
+  const link = {...first.evidence_links[0], asset_id: 'A'}
+  const source = {...review, evidenceLedger: {a2}, claims: [{...first, evidence_links: [link]}]}
+  const md = exportStudy(source, study, false)
+  assert.ok(md.split('## 文献对照')[0].includes('第 12 页 · 版本 2'))
+  assert.ok(md.includes('**结果**　正确引用（第 1 页 · 版本 2）'))
+  assert.ok(!md.includes('private-doc-uuid'))
+})
+test('unavailable review retains all pending warnings on export', () => {
+  const pending = { ...review, claims: [{...review.claims[0], verification_status: 'unverified'}],
+    outcome: 'completed_with_warnings', stopReason: 'review_unavailable' }
+  const md = exportStudy(pending, study, true)
+  for (const text of ['审核未完成', '未核验', '0/1', '重试']) assert.ok(md.includes(text))
+})
+// Optional build-to-client contract check. Exercise the real snapshot instead
+// of just the handcrafted objects used to probe individual edge cases.
+if (process.argv[2]) test('generated HTML replays pass, coverage gap and outage through the production view model', () => {
+  const html = fs.readFileSync(process.argv[2], 'utf8')
+  assert.ok(html.includes("connect-src 'none'") && !/<script[^>]*\ssrc=/i.test(html))
+  const {records, exercises} = JSON.parse(html.split('id="yy-data">')[1].split('</script>')[0])
+  assert.deepEqual(records.map(record => record.scenario), ['repaired', 'gap', 'unavailable'])
+  const titles = ['整稿通过', '任务有缺口', '审核未完成']
+  records.forEach((record, i) => {
+    const snapshot = readScienceData(record)
+    const brief = snapshot.researchBrief
+    const verdict = boardStatus(snapshot, brief)
+    assert.equal(verdict.title, titles[i])
+    assert.equal(verdict.supported, i === 2 ? 0 : 6)
+    const cells = selectPapers(snapshot, brief, '', brief.sections[1].id).flatMap(r => r.entries)
+    const result = cells.find(c => c.cells.result?.excerpt.includes('84%'))
+    assert.ok(result)
+    const row = snapshot.evidenceLedger[result.evidence_id]
+    const cell = result.cells.result
+    const passage = selectedPassage(row, cell.excerpt, cell)
+    assert.ok(passage.index >= 0 && passage.text.includes('80%'))
+    const exported = exportStudy(snapshot, brief, true)
+    assert.ok(exported.includes(titles[i]) && exported.includes('第 6 页 · 版本 1'))
+    assert.ok(!exported.includes('synthetic-remote-sensing') && !exported.includes('fixture-trial'))
+    if (!i) assert.ok(exported.includes('纠正引用') && exported.includes('修改正文'))
+    if (i === 1) assert.ok(exported.includes(brief.gaps[0]))
+  })
+  if (exercises.length) {
+    assert.equal(exercises.length, 3)
+    for (const {rows, suggestion, target, trap} of exercises) {
+      const [i, j] = target
+      assert.notEqual(rows[i].cells[j].value, rows[trap[0]].cells[trap[1]].value)
+      assert.ok(suggestion.rows.includes(rows[i].name))
+      rows.forEach(row => row.cells.forEach(cell =>
+        assert.equal(row.excerpt.slice(cell.start, cell.end), cell.value)))
+    }
+  }
 })
 console.log(`${count} frontend workflow checks passed`)

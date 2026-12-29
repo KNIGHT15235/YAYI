@@ -75,8 +75,14 @@ def provider_search_terms(values) -> list[str]:
     return result
 
 
+def publication_years(query: str) -> list[int]:
+    """An output target such as 1800–2000 字 is not a publication filter."""
+    query = re.sub(r"(?<!\d)\d{3,5}\s*(?:[-—–~～至到]\s*\d{3,5})?\s*(?:个)?字", "", query)
+    return [int(y) for y in re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', query)]
+
+
 def query_scope(query: str) -> dict:
-    years = [int(y) for y in re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)', query)]
+    years = publication_years(query)
     today = date.today()
     start, end = (min(years), max(years)) if years else (today.year - 5, today.year)
     end = min(end, today.year)

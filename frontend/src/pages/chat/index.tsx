@@ -695,9 +695,10 @@ export default function Index() {
               })
             }
 
-            if (['literature_corpus', 'evidence_assessment', 'hypotheses', 'planning_complete', 'claim_verification', 'report_draft', 'revision_complete'].includes(json.type)) {
+            if (['research_brief', 'literature_corpus', 'evidence_assessment', 'hypotheses', 'planning_complete', 'claim_verification', 'report_draft', 'revision_complete'].includes(json.type)) {
               const payload = json.content || json
-              const patch = json.type === 'literature_corpus' ? { papers: payload.papers || [], evidenceLedger: payload.evidence_ledger || {} }
+              const patch = json.type === 'research_brief' ? { researchBrief: payload }
+                : json.type === 'literature_corpus' ? { papers: payload.papers || [], evidenceLedger: payload.evidence_ledger || {} }
                 : json.type === 'evidence_assessment' ? { evidenceAssessment: payload }
                 : ['hypotheses', 'planning_complete'].includes(json.type) ? { hypotheses: payload.hypotheses || [] }
                 : ['report_draft', 'revision_complete'].includes(json.type) ? mergeScienceData(target.scienceData, payload)
@@ -1795,7 +1796,7 @@ export default function Index() {
     researchDetailsRef.current.forEach((detail, stepId) => {
       console.log(`[前端] 聚合步骤 ${stepId}: searchResults=${detail.searchResults?.length || 0}, charts=${detail.charts?.length || 0}, hasGraph=${!!detail.knowledgeGraph}, hasReport=${!!detail.streamingReport}, sections=${detail.sections?.length || 0}`)
 
-      for (const field of ['papers', 'evidenceLedger', 'claims', 'claimVerification', 'manualReview', 'evidenceAssessment', 'hypotheses', 'outcome', 'reviewVerdict', 'stopReason'] as const) {
+      for (const field of ['researchBrief', 'papers', 'evidenceLedger', 'claims', 'claimVerification', 'manualReview', 'evidenceAssessment', 'hypotheses', 'outcome', 'reviewVerdict', 'stopReason'] as const) {
         if (detail[field] !== undefined) scienceData = { ...scienceData, [field]: detail[field] }
       }
       // 收集搜索结果

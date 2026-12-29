@@ -9,6 +9,7 @@ import ProcessReport, { SectionDraft } from './process-report'
 import styles from './index.module.scss'
 import type { ScienceResearchData, Paper } from '@/api/research-types'
 import EvidenceReview from './evidence-review'
+import ResearchBoard from './research-board'
 
 export interface SearchResult extends Paper {
   id: string
@@ -81,7 +82,7 @@ interface ResearchDetailProps {
   onClose?: () => void
 }
 
-type TabKey = 'results' | 'papers' | 'graph' | 'charts' | 'report' | 'evidence'
+type TabKey = 'board' | 'results' | 'papers' | 'graph' | 'charts' | 'report' | 'evidence'
 
 const stepLabels: Record<ResearchStep['type'], string> = {
   planning: '研究计划',
@@ -95,7 +96,9 @@ const stepLabels: Record<ResearchStep['type'], string> = {
 }
 
 export default function ResearchDetail({ data, steps = [], onStepClick }: ResearchDetailProps) {
-  const [activeTab, setActiveTab] = useState<TabKey>('results')
+  const [tab, setActiveTab] = useState<TabKey>()
+  const activeTab = tab === 'board' && !data?.researchBrief ? 'results'
+    : tab ?? (data?.researchBrief ? 'board' : 'results')
 
   console.log(`[ResearchDetail] 渲染，data=${data ? 'exists' : 'null'}, steps=${steps.length}`)
   if (data) {
@@ -148,6 +151,8 @@ export default function ResearchDetail({ data, steps = [], onStepClick }: Resear
       count: reportCount > 0 ? reportCount : undefined,
     },
   ]
+
+  if (data?.researchBrief) tabs.unshift({ key: 'board', label: '研究看板', icon: <FileTextOutlined /> })
 
   return (
     <div className={styles.panel}>
@@ -205,6 +210,9 @@ export default function ResearchDetail({ data, steps = [], onStepClick }: Resear
 
       {/* 内容区 */}
       <div className={styles.content}>
+        {activeTab === 'board' && data?.researchBrief && (
+          <ResearchBoard key={data.researchBrief.query} data={data} brief={data.researchBrief} report={data.streamingReport} />
+        )}
         {activeTab === 'results' && <SearchResults data={data?.searchResults} />}
         {activeTab === 'papers' && <SearchResults data={data?.papers?.map((paper, index) => ({ ...paper, id: String(paper.source_id || paper.id || index), source: paper.provider || '学术文献', snippet: paper.abstract || paper.content }))} />}
         {activeTab === 'evidence' && <EvidenceReview data={data} />}

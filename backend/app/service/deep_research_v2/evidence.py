@@ -36,6 +36,24 @@ def canonical_source(row):
     return str(row.get("source_id") or row.get("url") or row.get("document_id") or "")
 
 
+def source_groups(rows):
+    """Use one unambiguous DOI for a document, even when only one chunk has it.
+
+    If the same source carries conflicting DOIs, neither is safe for merging
+    across channels. Never change the original evidence or its locator.
+    """
+    by_source = {}
+    for row in rows:
+        sid = row.get("source_id")
+        if not sid or not row.get("doi"):
+            continue
+        identity = canonical_source(row)
+        if re.fullmatch(r"doi:10\.\d{4,9}/\S+", identity):
+            by_source.setdefault(sid, set()).add(identity)
+    return {sid: stable_id("src_", next(iter(identities))) for sid, identities in by_source.items()
+            if len(identities) == 1}
+
+
 def research_sources(state):
     """One source per document/paper, independently of the retrieval channel.
 
@@ -47,16 +65,14 @@ def research_sources(state):
     known = {row.get("source_id") for row in rows}
     rows.extend(row for row in state.get("papers", []) if row.get("source_id") not in known
                 and row.get("evidence_id") not in ledger)
+    groups = source_groups(rows)
     grouped = {}
     levels = {"metadata": 0, "abstract": 1, "local_text": 2, "full_text": 3}
     for row in rows:
         source_id = row.get("source_id")
         if not source_id:
             continue
-        identity = canonical_source(row)
-        # Only an explicit valid DOI may join distinct local/Web identities.
-        # A similar title is not enough to merge independent uploaded files.
-        canonical_id = stable_id("src_", identity) if re.match(r"^doi:10\.\d{4,9}/\S+$", identity) else source_id
+        canonical_id = groups.get(source_id, source_id)
         previous = grouped.get(canonical_id)
         ids = list(dict.fromkeys((previous or {}).get("evidence_ids", []) +
                                 ([row["evidence_id"]] if row.get("evidence_id") else [])))
@@ -71,6 +87,8 @@ def research_sources(state):
         strength = lambda value: (levels.get(value.get("evidence_level"), 0), len(value.get("content") or ""))
         if previous is None or strength(row) > strength(previous):
             grouped[canonical_id] = {**row}
+        if source_id in groups and not grouped[canonical_id].get("doi"):
+            grouped[canonical_id]["doi"] = row.get("doi") or (previous or {}).get("doi")
         grouped[canonical_id].update(source_id=canonical_id, evidence_ids=ids, source_aliases=aliases,
                                      source_types=origins, document_versions=versions)
     def order(row):
@@ -126,6 +144,27 @@ def _merge_asset_contexts(previous, incoming):
     return list(by_id.values())
 
 
+def _local_identity(ledger, row, source_id, chunk_key):
+    """A new document version must not overwrite an earlier quoted chunk.
+
+    Reuse a legacy ID only for the same library, document, version and chunk.
+    This also keeps pre-existing checkpoints navigable after a new retrieval.
+    """
+    def fields(record):
+        return tuple(str(record[k]) if record.get(k) is not None else None
+                     for k in ("knowledge_base_id", "document_id", "document_version"))
+
+    kb, doc, version = fields(row)
+    legacy = any(entry.get("source_id") == source_id and fields(entry)[:2] == (kb, doc)
+                 for entry in ledger.values())
+    if not legacy:
+        source_id = stable_id("src_", json.dumps(["local", kb, doc]))
+    eid = stable_id("ev_", source_id + ":" + chunk_key)
+    if eid not in ledger or fields(ledger[eid]) != (kb, doc, version):
+        eid = stable_id("ev_", json.dumps(["version", source_id, version, chunk_key]))
+    return source_id, eid
+
+
 def register_evidence(state, row, *, local=False):
     ensure_science_state(state)
     identity = ("document:" + str(row.get("document_id"))) if local and row.get("document_id") else canonical_source(row)
@@ -146,8 +185,14 @@ def register_evidence(state, row, *, local=False):
                 source_id = prior["source_id"]
                 break
     # A local document can contain many independent chunks/assets.
-    chunk_key = str(row.get("chunk_id") or row.get("asset_id") or "") if local else "abstract"
-    evidence_id = stable_id("ev_", source_id + ":" + chunk_key)
+    chunk_key = "abstract"
+    if local:
+        chunk_key = str(next((row[key] for key in ("chunk_id", "asset_id", "chunk_index")
+                              if row.get(key) is not None and row[key] != ""), ""))
+    if local and row.get("document_id"):
+        source_id, evidence_id = _local_identity(state["evidence_ledger"], row, source_id, chunk_key)
+    else:
+        evidence_id = stable_id("ev_", source_id + ":" + chunk_key)
     content = str(row.get("abstract") or row.get("content") or row.get("summary") or "").strip()
     locator = row.get("locator") or row.get("locators") or {"section": "摘要" if content else "文献元数据"}
     evidence = {
@@ -345,6 +390,72 @@ def evidence_quote_candidates(evidence):
             if source_count >= 12:
                 break
     return candidates
+
+
+def comparison_rows(materials, proposals):
+    """The analyst selects existing excerpts, never supplies a cell's wording.
+
+    Bind fields to a single visible evidence fragment per row. No combining
+    settings from one experiment with the outcome of an unrelated source.
+    """
+    if not isinstance(proposals, list):
+        return []
+    visible, bindings = {}, {}
+    for material in materials:
+        if material.get("evidence_level") == "metadata":
+            continue
+        assets = {a.get("asset_id") for a in material.get("assets", []) if a.get("type") != "image"
+                  and (a.get("hydration") or {}).get("status") in {"complete", "partial"}}
+        bindings[material["evidence_id"]] = {
+            k: material[k] for k in ("knowledge_base_id", "document_id", "document_version", "chunk_id")
+            if material.get(k) is not None}
+        visible[material["evidence_id"]] = {
+            c["quote_id"]: c for c in material.get("quote_candidates", [])
+            if not c.get("asset_id") or c["asset_id"] in assets}
+    rows, seen = [], set()
+    for proposal in proposals[:24]:
+        if not isinstance(proposal, dict):
+            continue
+        eid = proposal.get("evidence_id")
+        if not isinstance(eid, str) or eid not in visible or eid in seen:
+            continue
+        cells = {}
+        for key in ("method", "setting", "result", "limitation"):
+            qid = proposal.get(key)
+            if isinstance(qid, str) and qid in visible[eid]:
+                selected = visible[eid][qid]
+                cells[key] = {"quote_id": qid, "excerpt": selected["quote"], **bindings[eid],
+                              **{k: selected[k] for k in ("asset_id", "text_span") if k in selected}}
+        if cells:
+            rows.append({"evidence_id": eid, "cells": cells})
+            seen.add(eid)
+    return rows
+
+
+def presented_links(links, materials):
+    """Validate a normalized pointer against the exact evidence shown to Writer.
+
+    The ledger may contain longer text and more assets than this particular prompt.
+    Even a genuine quote ID must have been offered for that material in this call.
+    """
+    for link in links:
+        source = materials.get(link["evidence_id"])
+        if not source:
+            return False
+        if link.get("quote_id") and not any(q["quote_id"] == link["quote_id"]
+                                             for q in source.get("quote_candidates", [])):
+            return False
+        text = source.get("text", "")
+        if link.get("asset_id"):
+            asset = next((a for a in source.get("assets", []) if a.get("asset_id") == link["asset_id"]), None)
+            if not asset:
+                return False
+            text = asset.get("content") or ""
+        if link.get("quote") and link["quote"] not in text:
+            return False
+        if link.get("text_span") and link["text_span"]["end"] > len(text):
+            return False
+    return True
 
 
 def normalize_evidence_links(state, evidence_ids, links=None):
@@ -587,6 +698,36 @@ def _manual_report_notes(state):
     return " ".join(summary + missing), notes, changed != len(targets) or not manual.get("applied")
 
 
+def render_source_comparison(state, claims):
+    """An extractive appendix, not a second unreviewed narrative."""
+    rows = state.get("comparison_rows") or []
+    cited = {eid for claim in claims for eid in claim.get("evidence_ids", [])}
+    if not rows or not cited:
+        return ""
+    papers = research_sources(state)
+    numbers = {eid: i for i, paper in enumerate(papers, 1) for eid in paper["evidence_ids"]}
+    cells = ["|出处|方法|实验设置|结果|适用边界|", "|---|---|---|---|---|"]
+    for row in rows:
+        eid = row["evidence_id"]
+        if eid not in cited or eid not in numbers:
+            continue
+        source = state["evidence_ledger"][eid]
+        fields = []
+        for key in ("method", "setting", "result", "limitation"):
+            cell = row["cells"].get(key)
+            if not cell or cell.get("document_version") != source.get("document_version"):
+                fields.append("未提取")
+                continue
+            excerpt = " ".join(cell["excerpt"].split())
+            fields.append(re.sub(r"([\\|\[\]*_\x60<>])", r"\\\1", excerpt))
+        if any(field != "未提取" for field in fields):
+            cells.append(f"|[{numbers[eid]}]|" + "|".join(fields) + "|")
+    if len(cells) == 2:
+        return ""
+    return ("## 已引材料的原文对照\n\n下表只摘录本次分析可见的原文，空缺不补写。"
+            "不同实验条件下的数字不能直接排名。正文的支持性另按声明核验。\n\n" + "\n".join(cells))
+
+
 def render_science_report(state):
     stats = state.get("corpus_statistics", {})
     sources = sync_sources(state)
@@ -632,7 +773,15 @@ def render_science_report(state):
         quality += f"\n\n停止原因：{_STOP_REASONS.get(stop, '本轮研究已停止')}（`{stop}`）。"
     if state.get("quality_review_note"):
         quality += "\n\n" + str(state["quality_review_note"])
-    parts = [f"# {state['query']}\n", "<!-- research-quality-summary -->\n\n## 质量审核与交付状态\n\n" + quality,
+    cap = state.get("writing_brief", {}).get("representative_limit")
+    if cap:
+        cited_ids = {eid for claim in claims for eid in claim.get("evidence_ids", [])}
+        used = sum(not cited_ids.isdisjoint(row["evidence_ids"]) for row in sources)
+        note += f" 本次正文要求最多 {cap} 篇代表文献，实际引用 {used} 篇。检索候选和正文引用分开统计。"
+    title = state.get("writing_brief", {}).get("title") or state["query"]
+    if title != state["query"]:
+        note += "\n\n**调研任务**　" + " ".join(state["query"].split())
+    parts = [f"# {title}\n", "<!-- research-quality-summary -->\n\n## 质量审核与交付状态\n\n" + quality,
              "## 研究范围与证据\n\n" + note]
     numbers = citation_numbers(state)
     for section in state.get("science_sections", []):
@@ -674,12 +823,17 @@ def render_science_report(state):
             if claim.get("claim_id") in manual_notes:
                 paragraphs.append(manual_notes[claim["claim_id"]])
         parts.append(f"## {section['title']}\n\n" + "\n\n".join(paragraphs))
+    comparisons = render_source_comparison(state, claims)
+    if comparisons:
+        parts.append(comparisons)
     if stats:
+        sampling = ("公开文献按年份均衡取样并优先保留可读摘要。" if web_count else
+                    "样本仅来自本次检索命中的本地文献。")
         parts.append("## 文献集统计与图谱口径\n\n"
                      f"以下统计仅描述本次检索集（{count} 篇），不代表领域全部文献。年份分布直接统计文献元数据；"
-                     "文献按年份均衡取样并优先保留可读摘要，柱状图不能用于推断领域发文趋势。"
-                     "方法关键词由标题/摘要的明确词项匹配获得，为可重叠标签，不等同于论文主要方法或性能排名。"
-                     "图谱边分别表示文献属于本次研究集、发表年份、标题/摘要提及的方法关键词。"
+                     f"{sampling}样本受检索条件和材料可用性影响，柱状图不能用于推断领域发文趋势。"
+                     "方法关键词由标题和本次取得的摘要或正文片段匹配获得，为可重叠标签，不等同于论文主要方法或性能排名。"
+                     "图谱边分别表示文献属于本次研究集、发表年份、材料提及的方法关键词。"
                      "缺失年份或方法元数据的本地文档不补造属性，相关统计可能仅覆盖部分来源。")
         if stats.get("year_distribution"):
             parts.append("![文献年份分布](corpus_years)")
@@ -687,15 +841,21 @@ def render_science_report(state):
             parts.append("![方法关键词分布](corpus_methods)")
         method_tags = stats.get("paper_tags", {})
         refs = {r["source_id"]: r for r in references_from_ledger(state)}
-        matrix = ["|编号|文献|年份|标题/摘要方法关键词|", "|---|---|---|---|"]
+        cited = {eid for c in claims for eid in c.get("evidence_ids", [])}
+        matrix = ["|编号|文献|年份|材料类型|方法关键词|正文引用|", "|---|---|---|---|---|---|"]
         for paper in state.get("papers", []):
             ref = refs.get(paper["source_id"])
             if not ref:
                 continue
+            if cap and cited.isdisjoint(paper.get("evidence_ids", [])):
+                continue
             title = str(ref["title"]).replace("|", " ").replace("\n", " ")
             tags = "、".join(method_tags.get(paper["source_id"], [])) or "未匹配预设词项"
-            matrix.append(f"|{ref['id']}|[{title}]({ref['url']})|{ref.get('year') or '—'}|{tags}|")
-        parts.append("## 纳入文献对照表\n\n" + "\n".join(matrix))
+            level = {"local_text": "本地片段", "full_text": "正文", "abstract": "摘要"}.get(
+                paper.get("evidence_level"), "仅题录")
+            used = "已引用" if not cited.isdisjoint(paper.get("evidence_ids", [])) else "未引用"
+            matrix.append(f"|{ref['id']}|[{title}]({ref['url']})|{ref.get('year') or '—'}|{level}|{tags}|{used}|")
+        parts.append(("## 正文引用的代表文献" if cap else "## 纳入文献对照表") + "\n\n" + "\n".join(matrix))
     parts.append("## 参考文献\n\n" + bibliography(state))
     state["references"] = references_from_ledger(state)
     state["final_report"] = "\n\n".join(parts)

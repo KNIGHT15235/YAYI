@@ -8,6 +8,17 @@
 
 新版说明见 [证据审核与修订](docs/证据审核与修订.md) 和 [分层评测回放](docs/分层评测回放.md)。可先用 `python audit/replay_evaluation.py --example` 跑通离线示例。
 
+## 先体验一次完整的研究
+
+[科研工作台与面试演示](docs/科研工作台与面试演示.md) 提供两分钟演示路线、来源和实现对照、运行方式与验证边界。
+
+- **研究概览**按章节查看检索命中、写作取材、正文引用和逐条核验结果。带新版数据的历史报告可以直接展开对应看板。
+- **文献对照**按章节、年份、方法关键词及引用状态筛选。点击单元格查看对应版本的原文摘录。
+- **审核与修订**展示错引纠正、结论收窄和未采纳的修改。候选摘录与复审判定分开保留。
+- **综述正文**按章节展开依据并导出 Markdown 记录。缺口、未核验状态和修订摘要随报告保留。
+
+在已装好依赖的环境里，从仓库根目录运行 `python audit/build_interview_demo.py` 可生成 `frontend/dist-demo/雅意科研工作台.html`。演示使用合成文献和模拟模型回复，执行项目的实际调度、校验、修订与停止逻辑。可选的 `--papers` 增加本地真实论文表格定位练习。两种模式均不需要模型密钥。
+
 ## 科研流程
 
 ```text
@@ -35,7 +46,7 @@
 
 ## 本机 WSL 运行
 
-以下是本次实际验收环境，而非克隆仓库后自动具备的配置：
+下表记录历史验收时的本机环境。新克隆的仓库需要单独准备依赖和服务。
 
 | 组件 | 已验收配置 |
 |---|---|
@@ -52,14 +63,14 @@
 
 ```bash
 # 终端一：后端；显式使用本次账户已验证可用的模型
-cd /mnt/d/ldj/01/YAYI_0929/backend
+cd /mnt/d/ldj/01/YAYI_remote_review_20261015/backend
 DEFAULT_MODEL=qwen-plus NEWS_COLLECTION_ENABLED=false MEMORY_AUTO_ENABLED=false \
   /home/ldj/anaconda3/envs/yayi_b/bin/python app/app_main.py
 ```
 
 ```bash
 # 终端二：前端
-cd /mnt/d/ldj/01/YAYI_0929/frontend
+cd /mnt/d/ldj/01/YAYI_remote_review_20261015/frontend
 node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5199 --strictPort
 ```
 
@@ -109,7 +120,9 @@ node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5199 --strictPort
 合成测试材料只验证工程链路，不能用于证明 Recall@20=91% 或引文事实错误率12%→3%。任意 PDF 字符级高亮、图像事实理解、正式质量评测与生产性能也不属于本轮已通过范围。
 
 ```bash
-# 在仓库根目录运行；完整22模块命令见最新复验报告
+# 在仓库根目录运行完整的离线回归，Windows 命令见科研工作台说明
+python audit/run_offline_regressions.py --quiet
+# 以下环境检查使用本机已配置的 WSL 解释器
 /home/ldj/anaconda3/envs/yayi_b/bin/python audit/live_acceptance.py preflight
 
 cd frontend

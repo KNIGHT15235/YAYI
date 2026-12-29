@@ -14,6 +14,7 @@ from .state import ResearchState, ResearchPhase, checkpoint_matches_session, cre
 from .agents import ChiefArchitect, DeepScout, CodeWizard, CriticMaster, LeadWriter, DataAnalyst
 from .evidence import ensure_science_state, scientific
 from .manual_review import manual_review_summary
+from .research_brief import build_research_brief
 
 
 def is_research_cancelled(session_id: str) -> bool:
@@ -526,6 +527,8 @@ class DeepResearchGraph:
                         "hypotheses", "corpus_statistics", "research_profile", "profile_id", "literature_errors"):
                 if key in state:
                     ui_state[key] = state[key]
+            if scientific(state):
+                ui_state["research_brief"] = build_research_brief(state)
 
             # 打印详细日志
             kg = ui_state.get("knowledge_graph", {})
@@ -664,6 +667,9 @@ class DeepResearchGraph:
                 } if scientific(state) or step in {"planning", "researching", "analyzing", "writing"} else None
                 cp_event = await save_checkpoint_async(step_info, next_step=next_step)
                 if cp_event:
+                    if scientific(state):
+                        # Publish exactly the projection persisted with this step.
+                        yield {"type": "research_brief", "content": ui_state["research_brief"]}
                     yield cp_event
 
             # 完成
@@ -711,6 +717,7 @@ class DeepResearchGraph:
                 "stop_reason": state.get("stop_reason", "legacy_completion"),
                 "dropped_progress_events": message_queue.dropped_progress,
                 "decision_trace": state.get("decision_trace", []),
+                **({"research_brief": ui_state["research_brief"]} if scientific(state) else {}),
                 "node_timings": state.get("node_timings", []),
                 "final_report": state.get("final_report", ""),
                 "quality_score": state.get("quality_score", 0.0),

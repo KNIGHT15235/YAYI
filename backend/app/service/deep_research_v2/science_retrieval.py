@@ -11,6 +11,7 @@ import re
 import time
 
 from .evidence import ensure_science_state, merge_scientific_papers, canonical_source
+from .source_selection import representative_limit
 from .literature_sources import (RetrievalBudget, RetrievalBudgetExhausted,
                                  collect_literature, query_scope)
 
@@ -319,8 +320,12 @@ async def collect_scientific_evidence(agent, state, *, queries=None, supplementa
 
                 try:
                     timeout = min(limits["query_timeout_seconds"], max(.01, deadline - time.monotonic()))
+                    # Provider sampling already keeps up to twice the target.
+                    # An explicit manuscript cap need not trigger the large survey default.
+                    target = int(state.get("research_profile", {}).get("min_papers", 60))
+                    target = min(target, representative_limit(state) or target)
                     rows = await asyncio.wait_for(collect_literature(
-                        data["original_query"], min_papers=int(state.get("research_profile", {}).get("min_papers", 60)),
+                        data["original_query"], min_papers=target,
                         progress=lambda event: _event(agent, state, **event), original_scope=data["scope"],
                         search_terms=[node["query"]] if node["query"] else None, budget=budget, on_papers=merge), timeout=timeout)
                     merge(rows)
